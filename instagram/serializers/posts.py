@@ -1,5 +1,3 @@
-import json
-
 from rest_framework import serializers
 
 from instagram.models import Post
@@ -8,11 +6,43 @@ from instagram.serializers.users import InstagramUserDetailSerializer
 from instagram.serializers.users import InstagramUserListSerializer
 from instagram.utils import normalize_instagram_post_url
 
-MAX_RAW_PAYLOAD_BYTES = 512 * 1024
+
+class PostArchiveRawOwnerSerializer(serializers.Serializer):
+    """Serializer for the owner object inside a raw Instagram post payload."""
+
+    id = serializers.CharField(
+        max_length=50,
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+    )
+    username = serializers.CharField(max_length=150)
+    fullName = serializers.CharField(  # noqa: N815
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default="",
+    )
+    isPrivate = serializers.BooleanField(  # noqa: N815
+        required=False,
+        allow_null=True,
+        default=False,
+    )
+    isVerified = serializers.BooleanField(  # noqa: N815
+        required=False,
+        allow_null=True,
+        default=False,
+    )
+    profilePicUrl = serializers.CharField(  # noqa: N815
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        default="",
+    )
 
 
-class PostArchiveSerializer(serializers.Serializer):
-    """Serializer for archiving an Instagram post from a URL or raw payload."""
+class CreatePostSerializer(serializers.Serializer):
+    """Serializer for creating or archiving an Instagram post from a URL or raw data."""
 
     url = serializers.URLField(
         max_length=2048,
@@ -21,7 +51,7 @@ class PostArchiveSerializer(serializers.Serializer):
         allow_blank=True,
         help_text="Instagram post, reel, or share URL to archive.",
     )
-    raw = serializers.JSONField(
+    raw = serializers.DictField(
         required=False,
         allow_null=True,
         help_text="Raw Instagram post payload.",
@@ -45,28 +75,24 @@ class PostArchiveSerializer(serializers.Serializer):
         return canonical_url
 
     def validate_raw(self, value):
-        """Validate the optional raw Instagram post payload.
+        """Validate that raw includes a valid owner object.
 
         Args:
-            value (dict, list, str, or None): Raw Instagram post payload.
+            value (dict or None): Raw Instagram post payload.
 
         Returns:
-            dict, list, str, or None: Validated non-empty payload, or None when empty.
+            dict or None: Raw payload with validated owner data, or None.
         """
         if value is None:
             return None
-        if not isinstance(value, dict | list | str):
-            msg = "raw must be a JSON object, array, or string."
-            raise serializers.ValidationError(msg)
-        if isinstance(value, str):
-            if not value.strip():
-                return None
-        elif not value:
-            return None
-        if len(json.dumps(value).encode("utf-8")) > MAX_RAW_PAYLOAD_BYTES:
-            msg = f"raw payload exceeds the {MAX_RAW_PAYLOAD_BYTES} byte limit."
-            raise serializers.ValidationError(msg)
-        return value
+        owner = value.get("owner")
+        if not isinstance(owner, dict):
+            msg = "This field is required."
+            raise serializers.ValidationError({"owner": [msg]})
+        owner_serializer = PostArchiveRawOwnerSerializer(data=owner)
+        if not owner_serializer.is_valid():
+            raise serializers.ValidationError({"owner": owner_serializer.errors})
+        return {**value, "owner": owner_serializer.validated_data}
 
     def validate(self, attrs):
         """Require at least one of url or raw.

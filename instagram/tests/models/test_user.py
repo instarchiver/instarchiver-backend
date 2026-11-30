@@ -6,6 +6,7 @@ import pytest
 import requests
 from django.core.exceptions import ImproperlyConfigured
 from django.db import DatabaseError
+from django.db import IntegrityError
 from django.test import TestCase
 
 from core.utils.saveapi import SaveAPIError
@@ -842,3 +843,91 @@ class TestUserUpdateStoriesFromSaveApi(TestCase):
         user = InstagramUserFactory()
         user.update_stories_from_saveapi_async()
         mock_delay.assert_called_once_with(user.uuid)
+
+
+class TestUserFromRawPayload(TestCase):
+    """Tests for saving owners from validated raw Instagram payloads."""
+
+    def _sample_raw_data(self):
+        return {
+            "owner": {
+                "id": "59555261982",
+                "username": "wo.ai.ni.media",
+                "fullName": "AI NEWS UPDATES TRENDS INSIGHT",
+                "isPrivate": False,
+                "isVerified": False,
+                "profilePicUrl": "https://instagram.fdps8-1.fna.fbcdn.net/v/low_150.jpg",
+            },
+        }
+
+    @patch("instagram.signals.user.update_profile_picture_from_url.delay")
+    @patch("instagram.tasks.user.auto_update_user_profile.delay")
+    def test_get_or_create_from_raw_saves_owner_from_sample_payload(
+        self,
+        mock_sync_profile,
+        mock_avatar_delay,
+    ):
+        with self.captureOnCommitCallbacks(execute=True):
+            user, created = User.get_or_create_from_raw(self._sample_raw_data())
+
+        assert created is True
+        assert user.instagram_id == "59555261982"
+        assert user.username == "wo.ai.ni.media"
+        assert user.full_name == "AI NEWS UPDATES TRENDS INSIGHT"
+        assert user.is_private is False
+        assert user.is_verified is False
+        assert (
+            user.original_profile_picture_url
+            == "https://instagram.fdps8-1.fna.fbcdn.net/v/low_150.jpg"
+        )
+        history = user.history.first()
+        assert history is not None
+        assert history.history_user is None
+        mock_avatar_delay.assert_called_once_with(str(user.uuid))
+        mock_sync_profile.assert_not_called()
+
+    def test_get_or_create_from_raw_reuses_existing_by_id_or_username(self):
+        existing_by_id = InstagramUserFactory(
+            instagram_id="59555261982",
+            username="old_handle",
+            full_name="Keep Existing",
+        )
+        user, created = User.get_or_create_from_raw(self._sample_raw_data())
+        assert created is False
+        assert user.uuid == existing_by_id.uuid
+        existing_by_id.refresh_from_db()
+        assert existing_by_id.full_name == "Keep Existing"
+
+        existing_by_username = InstagramUserFactory(
+            instagram_id=None,
+            username="CaseUser",
+            full_name="Keep CaseUser",
+        )
+        matched, created_case = User.get_or_create_from_raw(
+            {"owner": {"id": "888", "username": "caseuser", "fullName": "New"}},
+        )
+        assert created_case is False
+        assert matched.uuid == existing_by_username.uuid
+        existing_by_username.refresh_from_db()
+        assert existing_by_username.full_name == "Keep CaseUser"
+
+    def test_get_or_create_from_raw_recovers_from_integrity_error_race(self):
+        existing = InstagramUserFactory(
+            instagram_id="59555261982",
+            username="wo.ai.ni.media",
+        )
+        with (
+            patch.object(
+                User.objects,
+                "filter",
+                side_effect=[
+                    User.objects.none(),
+                    User.objects.filter(pk=existing.pk),
+                ],
+            ),
+            patch.object(User, "save", side_effect=IntegrityError("duplicate key")),
+        ):
+            user, created = User.get_or_create_from_raw(self._sample_raw_data())
+
+        assert created is False
+        assert user.uuid == existing.uuid

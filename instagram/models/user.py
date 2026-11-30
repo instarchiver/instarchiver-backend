@@ -9,8 +9,10 @@ from urllib.parse import urlparse
 
 import requests
 from django.db import DatabaseError
+from django.db import IntegrityError
 from django.db import models
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from simple_history.models import HistoricalRecords
 
@@ -548,3 +550,44 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
         if update_posts:
             # Queue a background task to update posts after the profile commits.
             transaction.on_commit(self.update_posts_from_api_async)
+
+    @classmethod
+    def get_or_create_from_raw(cls, raw_data):
+        """Return an existing user or create one from validated raw post data.
+
+        Args:
+            raw_data (dict): Validated raw post payload from CreatePostSerializer.
+
+        Returns:
+            tuple: (User, created) where created is True when a new row was saved.
+        """
+        owner = raw_data["owner"]
+        instagram_id = (owner.get("id") or "").strip() or None
+        username = owner["username"].strip()
+        lookup = Q(username__iexact=username)
+        if instagram_id:
+            lookup |= Q(instagram_id=instagram_id)
+
+        existing = cls.objects.filter(lookup).order_by("created_at").first()
+        if existing is not None:
+            return existing, False
+
+        user = cls(
+            instagram_id=instagram_id,
+            username=username,
+            full_name=owner.get("fullName") or "",
+            is_private=bool(owner.get("isPrivate")),
+            is_verified=bool(owner.get("isVerified")),
+            original_profile_picture_url=owner.get("profilePicUrl") or "",
+        )
+        # Keep raw-created owners out of the caller's daily add-user quota.
+        user._history_user = None  # type: ignore[attr-defined]
+        try:
+            with transaction.atomic():
+                user.save()
+        except IntegrityError:
+            existing = cls.objects.filter(lookup).order_by("created_at").first()
+            if existing is not None:
+                return existing, False
+            raise
+        return user, True

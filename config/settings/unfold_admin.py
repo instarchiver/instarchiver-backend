@@ -59,6 +59,11 @@ UNFOLD = {
                         "icon": "group",
                         "link": "/admin/auth/group/",
                     },
+                    {
+                        "title": "Auth Tokens",
+                        "icon": "key",
+                        "link": reverse_lazy("admin:authtoken_tokenproxy_changelist"),
+                    },
                 ],
             },
             {

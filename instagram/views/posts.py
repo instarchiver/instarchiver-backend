@@ -1,4 +1,3 @@
-import json
 import logging
 from datetime import timedelta
 
@@ -25,11 +24,12 @@ from core.utils.saveapi import SaveAPIError
 from core.utils.view_tracking import get_client_ip
 from core.utils.view_tracking import should_count_view
 from instagram.models import Post
+from instagram.models import User as InstagramUser
 from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
 from instagram.paginations import PostSimilarPageNumberPagination
 from instagram.schemas import post_archive_schema
-from instagram.serializers.posts import PostArchiveSerializer
+from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
@@ -58,9 +58,9 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     ordering = "-post_created_at"
 
     def get_serializer_class(self):
-        """Use PostArchiveSerializer for POST and PostListSerializer for GET."""
+        """Use CreatePostSerializer for POST and PostListSerializer for GET."""
         if self.request.method == "POST":
-            return PostArchiveSerializer
+            return CreatePostSerializer
         return PostListSerializer
 
     def get_throttles(self):
@@ -103,17 +103,18 @@ class PostListView(CachedListMixin, ListCreateAPIView):
                     },
                     status=status.HTTP_429_TOO_MANY_REQUESTS,
                 )
-
-        if raw is not None:
-            # shortcut: raw payload is only logged at INFO (also reaches Sentry
-            # breadcrumbs) and not persisted yet, replace when raw archiving lands
-            logger.info("Post archive raw payload: %s", json.dumps(raw))
-
-        if url:
             return self._archive_from_url_response(request, url)
 
+        owner, created = InstagramUser.get_or_create_from_raw(raw)
         return Response(
-            {"detail": "Raw payload received."},
+            {
+                "detail": "Owner saved.",
+                "owner": {
+                    "uuid": str(owner.uuid),
+                    "username": owner.username,
+                    "created": created,
+                },
+            },
             status=status.HTTP_202_ACCEPTED,
         )
 

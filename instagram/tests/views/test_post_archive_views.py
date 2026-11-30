@@ -1,4 +1,3 @@
-import json
 from datetime import timedelta
 from unittest.mock import patch
 
@@ -400,33 +399,99 @@ class PostArchiveViewTest(TestCase):
 
         mock_update_posts.assert_not_called()
 
+    @patch("instagram.signals.user.update_profile_picture_from_url.delay")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_only_logs_payload_and_returns_202(self, mock_fetch):
-        payload = {"id": "123", "shortcode": "C_abc123"}
-        with self.assertLogs("instagram.views.posts", level="INFO") as logs:
+    def test_archive_raw_only_saves_owner_and_returns_202(
+        self,
+        mock_fetch,
+        mock_avatar_delay,
+    ):
+        payload = {
+            "owner": {
+                "id": "59555261982",
+                "username": "wo.ai.ni.media",
+                "fullName": "AI NEWS UPDATES TRENDS INSIGHT",
+                "isPrivate": False,
+                "isVerified": False,
+                "profilePicUrl": "https://instagram.fdps8-1.fna.fbcdn.net/low.jpg",
+            },
+        }
+        with self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(self.url, {"raw": payload}, format="json")
 
         assert response.status_code == status.HTTP_202_ACCEPTED
-        assert response.data == {"detail": "Raw payload received."}
-        assert any(json.dumps(payload) in line for line in logs.output)
+        owner = InstagramUser.objects.get(username="wo.ai.ni.media")
+        assert response.data == {
+            "detail": "Owner saved.",
+            "owner": {
+                "uuid": str(owner.uuid),
+                "username": "wo.ai.ni.media",
+                "created": True,
+            },
+        }
+        assert owner.instagram_id == "59555261982"
+        assert owner.full_name == "AI NEWS UPDATES TRENDS INSIGHT"
+        assert (
+            owner.original_profile_picture_url
+            == "https://instagram.fdps8-1.fna.fbcdn.net/low.jpg"
+        )
+        mock_avatar_delay.assert_called_once_with(str(owner.uuid))
         mock_fetch.assert_not_called()
         assert not Post.objects.exists()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_blank_url_with_raw_logs_payload_and_returns_202(
+    def test_archive_raw_existing_owner_reuses_without_overwriting(self, mock_fetch):
+        existing = InstagramUserFactory(
+            instagram_id="59555261982",
+            username="wo.ai.ni.media",
+            full_name="Keep Existing Name",
+        )
+        response = self.client.post(
+            self.url,
+            {
+                "raw": {
+                    "owner": {
+                        "id": "59555261982",
+                        "username": "wo.ai.ni.media",
+                        "fullName": "Changed Name",
+                    },
+                },
+            },
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.data["owner"] == {
+            "uuid": str(existing.uuid),
+            "username": "wo.ai.ni.media",
+            "created": False,
+        }
+        existing.refresh_from_db()
+        assert existing.full_name == "Keep Existing Name"
+        mock_fetch.assert_not_called()
+
+    @patch("instagram.models.post.fetch_post_detail")
+    def test_archive_raw_without_owner_returns_400(self, mock_fetch):
+        response = self.client.post(self.url, {"raw": {"id": "123"}}, format="json")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert "owner" in response.data["raw"]
+        mock_fetch.assert_not_called()
+
+    @patch("instagram.models.post.fetch_post_detail")
+    def test_archive_blank_url_with_raw_saves_owner_and_returns_202(
         self,
         mock_fetch,
     ):
-        payload = {"id": "123"}
-        with self.assertLogs("instagram.views.posts", level="INFO") as logs:
-            response = self.client.post(
-                self.url,
-                {"url": "", "raw": payload},
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            {"url": "", "raw": {"owner": {"id": "123", "username": "alice"}}},
+            format="json",
+        )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
-        assert any(json.dumps(payload) in line for line in logs.output)
+        assert response.data["owner"]["username"] == "alice"
+        assert response.data["owner"]["created"] is True
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
@@ -438,40 +503,10 @@ class PostArchiveViewTest(TestCase):
 
     @patch("instagram.tasks.user.auto_update_user_profile.delay")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_both_url_and_raw_logs_raw_and_archives_url(
+    def test_archive_both_url_and_raw_archives_url(
         self,
         mock_fetch,
         mock_sync_profile,
-    ):
-        mock_fetch.return_value = _saveapi_post_response()
-        raw_payload = {"id": "123"}
-
-        with (
-            self.assertLogs("instagram.views.posts", level="INFO") as logs,
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            response = self.client.post(
-                self.url,
-                {
-                    "url": "https://www.instagram.com/p/C_abc123/",
-                    "raw": raw_payload,
-                },
-                format="json",
-            )
-
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4027001720088057574"
-        assert any(json.dumps(raw_payload) in line for line in logs.output)
-        mock_sync_profile.assert_called_once()
-
-    @patch("instagram.views.posts.logger.info")
-    @patch("instagram.tasks.user.auto_update_user_profile.delay")
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_url_with_empty_raw_does_not_log_raw_payload(
-        self,
-        mock_fetch,
-        mock_sync_profile,
-        mock_log_info,
     ):
         mock_fetch.return_value = _saveapi_post_response()
 
@@ -480,13 +515,13 @@ class PostArchiveViewTest(TestCase):
                 self.url,
                 {
                     "url": "https://www.instagram.com/p/C_abc123/",
-                    "raw": {},
+                    "raw": {"owner": {"id": "123", "username": "alice"}},
                 },
                 format="json",
             )
 
         assert response.status_code == status.HTTP_201_CREATED
-        mock_log_info.assert_not_called()
+        assert response.data["id"] == "4027001720088057574"
         mock_sync_profile.assert_called_once()
 
     @patch("instagram.models.post.fetch_post_detail")
@@ -498,12 +533,11 @@ class PostArchiveViewTest(TestCase):
             history_date=timezone.now() - timedelta(hours=1),
         )
 
-        with self.assertLogs("instagram.views.posts", level="INFO"):
-            response = self.client.post(
-                self.url,
-                {"raw": {"id": "123"}},
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            {"raw": {"owner": {"id": "123", "username": "alice"}}},
+            format="json",
+        )
 
         assert response.status_code == status.HTTP_202_ACCEPTED
         mock_fetch.assert_not_called()
@@ -512,7 +546,7 @@ class PostArchiveViewTest(TestCase):
         unauthenticated = APIClient()
         response = unauthenticated.post(
             self.url,
-            {"raw": {"id": "123"}},
+            {"raw": {"owner": {"id": "123", "username": "alice"}}},
             format="json",
         )
         assert response.status_code == status.HTTP_403_FORBIDDEN
