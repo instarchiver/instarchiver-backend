@@ -147,6 +147,16 @@ def generate_post_media_thumbnail(self, post_media_id):
 # ---------------------------------------------------------------------------
 # Periodic tasks (scheduled by Celery Beat)
 # ---------------------------------------------------------------------------
+# Task names to paste into the Django admin when creating a periodic task
+# (/admin/django_celery_beat/periodictask/). Schedule the two download tasks
+# hourly, because Instagram CDN URLs expire.
+#
+# instagram.tasks.post.periodic_download_post_thumbnails
+# instagram.tasks.post.periodic_process_post_thumbnails
+# instagram.tasks.post.periodic_generate_post_embeddings
+# instagram.tasks.post.periodic_create_post_media
+# instagram.tasks.post.periodic_download_post_media
+# instagram.tasks.post.periodic_generate_post_media_thumbnails
 
 
 @shared_task
