@@ -1,5 +1,7 @@
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
+from drf_spectacular.utils import inline_serializer
+from rest_framework import serializers
 
 from instagram.serializers.posts import PostArchiveSerializer
 from instagram.serializers.posts import PostDetailSerializer
@@ -7,14 +9,24 @@ from instagram.serializers.posts import PostDetailSerializer
 post_archive_schema = extend_schema(
     summary="Archive an Instagram post",
     description=(
-        "Fetch an Instagram post or reel from SaveAPI by URL and store it "
-        "in the archive. Returns 201 when newly archived or 200 if already saved."
+        "Archive an Instagram post or reel by URL via SaveAPI, or submit a raw "
+        "post payload. Returns 201 when newly archived, 200 if already saved, "
+        "or 202 when only a raw payload is logged."
     ),
     request=PostArchiveSerializer,
     responses={
         200: PostDetailSerializer,
         201: PostDetailSerializer,
-        400: OpenApiResponse(description="Invalid Instagram post URL"),
+        202: OpenApiResponse(
+            response=inline_serializer(
+                name="PostArchiveRawAcceptedResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+            description="Raw payload received and logged",
+        ),
+        400: OpenApiResponse(
+            description="Invalid request payload or Instagram post URL",
+        ),
         403: OpenApiResponse(description="Authentication required"),
         404: OpenApiResponse(description="Instagram post not found or private"),
         429: OpenApiResponse(

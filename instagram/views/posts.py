@@ -1,3 +1,4 @@
+import json
 import logging
 from datetime import timedelta
 
@@ -76,31 +77,44 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         return super().post(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
-        time_threshold = timezone.now() - timedelta(hours=24)
-        archived_post_ids = Post.history.filter(
-            Q(history_user=request.user)
-            & Q(history_date__gte=time_threshold)
-            & Q(history_type="+"),
-        ).values_list("id", flat=True)
-        recent_archives = Post.objects.filter(id__in=archived_post_ids).count()
-
-        if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
-            limit = self.MAX_POST_ARCHIVES_PER_DAY
-            return Response(
-                {
-                    "detail": (
-                        f"You have reached the limit of {limit} post archives "
-                        "in the last 24 hours. Please try again later."
-                    ),
-                },
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-            )
-
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        return self._archive_from_url_response(
-            request,
-            serializer.validated_data["url"],
+
+        url = serializer.validated_data.get("url")
+        raw = serializer.validated_data.get("raw")
+
+        if url:
+            time_threshold = timezone.now() - timedelta(hours=24)
+            archived_post_ids = Post.history.filter(
+                Q(history_user=request.user)
+                & Q(history_date__gte=time_threshold)
+                & Q(history_type="+"),
+            ).values_list("id", flat=True)
+            recent_archives = Post.objects.filter(id__in=archived_post_ids).count()
+
+            if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
+                limit = self.MAX_POST_ARCHIVES_PER_DAY
+                return Response(
+                    {
+                        "detail": (
+                            f"You have reached the limit of {limit} post archives "
+                            "in the last 24 hours. Please try again later."
+                        ),
+                    },
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
+
+        if raw is not None:
+            # shortcut: raw payload is only logged at INFO (also reaches Sentry
+            # breadcrumbs) and not persisted yet, replace when raw archiving lands
+            logger.info("Post archive raw payload: %s", json.dumps(raw))
+
+        if url:
+            return self._archive_from_url_response(request, url)
+
+        return Response(
+            {"detail": "Raw payload received."},
+            status=status.HTTP_202_ACCEPTED,
         )
 
     def _archive_from_url_response(self, request, url: str) -> Response:
