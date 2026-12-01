@@ -1,4 +1,6 @@
 import base64
+from datetime import UTC
+from datetime import datetime
 from io import BytesIO
 from unittest.mock import patch
 
@@ -648,3 +650,318 @@ class TestPostMediaGenerateThumbnail(TestCase):
         assert self.storage.exists(video.media.name)
         assert self.storage.exists(image.media.name)
         assert len(self._stored_files(video)) == 1
+
+
+class TestPostArchiveFromInstagramRaw(TestCase):
+    """Tests for Post.archive_from_instagram_raw."""
+
+    def _sample_raw_data(self, **overrides):
+        data = {
+            "source": "api_v1_media_info",
+            "pk": "4035036114023448895",
+            "shortcode": "Df_U_eYPYE_",
+            "mediaType": "image",
+            "takenAt": 1795719601,
+            "takenAtIso": "2026-11-26T19:00:01.000Z",
+            "caption": "Hello\x00world",
+            "owner": {
+                "id": "41593085177",
+                "username": "kten001",
+                "fullName": "k-ten@",
+                "isPrivate": False,
+                "isVerified": True,
+                "profilePicUrl": "https://instagram.fdps8-1.fna.fbcdn.net/avatar.jpg",
+            },
+            "media": [
+                {
+                    "index": 0,
+                    "id": "4035036114023448895_41593085177",
+                    "mediaType": "image",
+                    "width": 3072,
+                    "height": 4096,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
+        }
+        data.update(overrides)
+        return data
+
+    def test_creates_owner_post_and_post_media(self):
+        raw_data = self._sample_raw_data()
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.id == "4035036114023448895"
+        assert post.user.username == "kten001"
+        assert post.user.instagram_id == "41593085177"
+        assert post.variant == Post.POST_VARIANT_NORMAL
+        assert post.caption == "Helloworld"
+        assert post.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
+        assert post.width == 3072  # noqa: PLR2004
+        assert post.height == 4096  # noqa: PLR2004
+        assert post.post_created_at == datetime.fromtimestamp(1795719601, tz=UTC)
+        assert post.raw_data["caption"] == "Helloworld"
+
+        media = PostMedia.objects.get(post=post)
+        assert media.reference == "0"
+        assert media.media_url == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
+        assert (
+            media.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
+        )
+        assert media.width == 3072  # noqa: PLR2004
+        assert media.height == 4096  # noqa: PLR2004
+
+    def test_existing_post_is_reused_without_overwriting(self):
+        existing = PostFactory(id="4035036114023448895", caption="keep-me")
+
+        post, created = Post.archive_from_instagram_raw(
+            self._sample_raw_data(caption="new-caption"),
+        )
+
+        assert created is False
+        assert post.pk == existing.pk
+        existing.refresh_from_db()
+        assert existing.caption == "keep-me"
+        assert not PostMedia.objects.filter(post=existing).exists()
+
+    def test_taken_at_iso_fallback_and_null_index(self):
+        raw_data = self._sample_raw_data(
+            takenAt=1e20,
+            takenAtIso="2026-11-26T19:00:01.000Z",
+            media=[
+                {
+                    "index": None,
+                    "mediaType": "image",
+                    "width": None,
+                    "height": None,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.post_created_at == datetime(2026, 11, 26, 19, 0, 1, tzinfo=UTC)
+        media = PostMedia.objects.get(post=post)
+        assert media.reference == "0"
+
+    def test_invalid_taken_at_iso_does_not_raise(self):
+        raw_data = self._sample_raw_data(
+            pk="4035036114023448896",
+            takenAt=None,
+            takenAtIso="2026-02-30T12:00:00Z",
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.post_created_at is not None
+
+    def test_creates_single_video_post_and_post_media(self):
+        raw_data = self._sample_raw_data(
+            pk="4028064564506286393",
+            shortcode="Dfmj2E7vFk5",
+            mediaType="video",
+            productType="clips",
+            owner={"id": "79648247182", "username": "spritecook.ai"},
+            media=[
+                {
+                    "index": 0,
+                    "mediaType": "video",
+                    "width": 1080,
+                    "height": 1920,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4",
+                },
+            ],
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.variant == Post.POST_VARIANT_VIDEO
+        assert post.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg"
+        assert post.width == 1080  # noqa: PLR2004
+        assert post.height == 1920  # noqa: PLR2004
+
+        media = PostMedia.objects.get(post=post)
+        assert media.reference == "0"
+        assert media.media_url == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
+        assert (
+            media.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg"
+        )
+
+    def test_video_without_image_url_falls_back_post_thumbnail_to_video_url(self):
+        raw_data = self._sample_raw_data(
+            pk="4028064564506286394",
+            mediaType="video",
+            media=[
+                {
+                    "index": 0,
+                    "mediaType": "video",
+                    "width": 1080,
+                    "height": 1920,
+                    "imageUrl": "",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4",
+                },
+            ],
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.variant == Post.POST_VARIANT_VIDEO
+        assert post.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
+
+        media = PostMedia.objects.get(post=post)
+        assert media.media_url == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
+        assert media.thumbnail_url == ""
+
+    def test_creates_all_video_carousel_in_order(self):
+        video_items = [
+            {
+                "index": idx,
+                "mediaType": "video",
+                "width": 1912,
+                "height": 1078,
+                "imageUrl": f"https://instagram.fdps8-1.fna.fbcdn.net/cover_{idx}.jpg",
+                "videoUrl": f"https://instagram.fdps8-1.fna.fbcdn.net/clip_{idx}.mp4",
+            }
+            for idx in range(7)
+        ]
+        raw_data = self._sample_raw_data(
+            pk="4038962894859887720",
+            shortcode="DgNR1qBG2Ro",
+            mediaType="carousel",
+            productType="carousel_container",
+            owner={"id": "45374573700", "username": "openai"},
+            media=video_items,
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.variant == Post.POST_VARIANT_CAROUSEL
+        assert (
+            post.thumbnail_url == "https://instagram.fdps8-1.fna.fbcdn.net/cover_0.jpg"
+        )
+        assert post.width == 1912  # noqa: PLR2004
+        assert post.height == 1078  # noqa: PLR2004
+
+        rows = list(PostMedia.objects.filter(post=post).order_by("id"))
+        assert len(rows) == 7  # noqa: PLR2004
+        for idx, row in enumerate(rows):
+            assert row.reference == str(idx)
+            assert row.media_url == (
+                f"https://instagram.fdps8-1.fna.fbcdn.net/clip_{idx}.mp4"
+            )
+            assert row.thumbnail_url == (
+                f"https://instagram.fdps8-1.fna.fbcdn.net/cover_{idx}.jpg"
+            )
+
+    def test_mixed_carousel_with_null_and_duplicate_indices_uses_position(self):
+        raw_data = self._sample_raw_data(
+            pk="4038962894859887721",
+            mediaType="carousel",
+            media=[
+                {
+                    "index": None,
+                    "mediaType": "image",
+                    "width": 1080,
+                    "height": 1350,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/slide0.jpg",
+                    "videoUrl": "",
+                },
+                {
+                    "index": 0,
+                    "mediaType": "video",
+                    "width": 1080,
+                    "height": 1350,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/slide1_cover.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/slide1.mp4",
+                },
+                {
+                    "index": 0,
+                    "mediaType": "image",
+                    "width": 1080,
+                    "height": 1350,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/slide2.jpg",
+                    "videoUrl": "",
+                },
+            ],
+        )
+
+        post, created = Post.archive_from_instagram_raw(raw_data)
+
+        assert created is True
+        assert post.variant == Post.POST_VARIANT_CAROUSEL
+        rows = list(PostMedia.objects.filter(post=post).order_by("id"))
+        assert [row.reference for row in rows] == ["0", "1", "2"]
+        assert rows[0].media_url == "https://instagram.fdps8-1.fna.fbcdn.net/slide0.jpg"
+        assert rows[1].media_url == "https://instagram.fdps8-1.fna.fbcdn.net/slide1.mp4"
+        assert rows[1].thumbnail_url == (
+            "https://instagram.fdps8-1.fna.fbcdn.net/slide1_cover.jpg"
+        )
+        assert rows[2].media_url == "https://instagram.fdps8-1.fna.fbcdn.net/slide2.jpg"
+
+    def test_dimensions_fallback_and_safety_bounds(self):
+        fallback_raw = self._sample_raw_data(
+            pk="4038962894859887722",
+            mediaType="video",
+            dimensions={"width": 720, "height": 1280},
+            media=[
+                {
+                    "mediaType": "video",
+                    "width": None,
+                    "height": None,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/c.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/v.mp4",
+                },
+            ],
+        )
+        post_fallback, _ = Post.archive_from_instagram_raw(fallback_raw)
+        assert post_fallback.width == 720  # noqa: PLR2004
+        assert post_fallback.height == 1280  # noqa: PLR2004
+
+        partial_raw = self._sample_raw_data(
+            pk="4038962894859887723",
+            mediaType="image",
+            dimensions={"width": 720, "height": 1280},
+            media=[
+                {
+                    "mediaType": "image",
+                    "width": 1080,
+                    "height": None,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
+        )
+        post_partial, _ = Post.archive_from_instagram_raw(partial_raw)
+        assert post_partial.width == 1080  # noqa: PLR2004
+        assert post_partial.height is None
+
+        bad_dims_raw = self._sample_raw_data(
+            pk="4038962894859887724",
+            mediaType="video",
+            dimensions={"width": 2_147_483_648, "height": True},
+            media=[
+                {
+                    "mediaType": "video",
+                    "width": 1e20,
+                    "height": None,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/c.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/v.mp4",
+                },
+            ],
+        )
+        post_bad_dims, _ = Post.archive_from_instagram_raw(bad_dims_raw)
+        assert post_bad_dims.width is None
+        assert post_bad_dims.height is None
+
+        from instagram.utils import positive_int  # noqa: PLC0415
+
+        assert positive_int(float("inf")) is None
+        assert positive_int(value=True) is None
+        assert positive_int(2_147_483_648) is None

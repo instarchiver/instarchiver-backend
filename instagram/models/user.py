@@ -21,27 +21,14 @@ from core.utils.saveapi import SaveAPIError
 from core.utils.saveapi import fetch_post_detail
 from core.utils.saveapi import fetch_user_profile
 from core.utils.saveapi import fetch_user_stories as fetch_user_stories_from_saveapi
+from instagram.constants import MAX_MEDIA_URL_LENGTH
 from instagram.constants import PROFILE_DUPLICATE_ACCOUNT
 from instagram.constants import PROFILE_ID_MISMATCH
 from instagram.misc import get_user_profile_picture_upload_location
 from instagram.models.mixins import ViewCountMixin
+from instagram.utils import strip_nul_bytes
 
 logger = logging.getLogger(__name__)
-MAX_MEDIA_URL_LENGTH = 2500
-
-
-def _strip_nul_bytes(value):
-    """Recursively remove NUL bytes so PostgreSQL JSONB accepts upstream payloads."""
-    if isinstance(value, str):
-        return value.replace("\x00", "")
-    if isinstance(value, list):
-        return [_strip_nul_bytes(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            _strip_nul_bytes(k) if isinstance(k, str) else k: _strip_nul_bytes(v)
-            for k, v in value.items()
-        }
-    return value
 
 
 class GetUserPostMixIn:
@@ -194,7 +181,7 @@ class GetUserPostMixIn:
             "caption": caption,
             "thumbnail_url": thumbnail_url,
             # credits is billing data, not post data.
-            "raw_data": _strip_nul_bytes(
+            "raw_data": strip_nul_bytes(
                 {key: value for key, value in response.items() if key != "credits"},
             ),
         }

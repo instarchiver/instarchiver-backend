@@ -399,99 +399,230 @@ class PostArchiveViewTest(TestCase):
 
         mock_update_posts.assert_not_called()
 
+    def _raw_image_post_payload(self, **overrides):
+        payload = {
+            "source": "api_v1_media_info",
+            "pk": "4035036114023448895",
+            "shortcode": "Df_U_eYPYE_",
+            "mediaType": "image",
+            "takenAt": 1795719601,
+            "takenAtIso": "2026-11-26T19:00:01.000Z",
+            "caption": "Single image caption",
+            "owner": {
+                "id": "41593085177",
+                "username": "kten001",
+                "fullName": "k-ten@",
+                "isPrivate": False,
+                "isVerified": True,
+                "profilePicUrl": "https://instagram.fdps8-1.fna.fbcdn.net/avatar.jpg",
+            },
+            "media": [
+                {
+                    "index": 0,
+                    "mediaType": "image",
+                    "width": 3072,
+                    "height": 4096,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
+        }
+        payload.update(overrides)
+        return payload
+
     @patch("instagram.signals.user.update_profile_picture_from_url.delay")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_only_saves_owner_and_returns_202(
+    def test_archive_raw_single_image_saves_post_and_returns_201(
         self,
         mock_fetch,
         mock_avatar_delay,
     ):
-        payload = {
-            "owner": {
-                "id": "59555261982",
-                "username": "wo.ai.ni.media",
-                "fullName": "AI NEWS UPDATES TRENDS INSIGHT",
-                "isPrivate": False,
-                "isVerified": False,
-                "profilePicUrl": "https://instagram.fdps8-1.fna.fbcdn.net/low.jpg",
-            },
-        }
+        payload = self._raw_image_post_payload()
         with self.captureOnCommitCallbacks(execute=True):
             response = self.client.post(self.url, {"raw": payload}, format="json")
 
-        assert response.status_code == status.HTTP_202_ACCEPTED
-        owner = InstagramUser.objects.get(username="wo.ai.ni.media")
-        assert response.data == {
-            "detail": "Owner saved.",
-            "owner": {
-                "uuid": str(owner.uuid),
-                "username": "wo.ai.ni.media",
-                "created": True,
-            },
-        }
-        assert owner.instagram_id == "59555261982"
-        assert owner.full_name == "AI NEWS UPDATES TRENDS INSIGHT"
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["id"] == "4035036114023448895"
+        assert response.data["variant"] == Post.POST_VARIANT_NORMAL
+        assert response.data["caption"] == "Single image caption"
+        assert response.data["width"] == 3072  # noqa: PLR2004
+        assert response.data["height"] == 4096  # noqa: PLR2004
+        assert response.data["user"]["username"] == "kten001"
+        assert len(response.data["media"]) == 1
         assert (
-            owner.original_profile_picture_url
-            == "https://instagram.fdps8-1.fna.fbcdn.net/low.jpg"
+            response.data["media"][0]["media_url"]
+            == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
         )
+
+        owner = InstagramUser.objects.get(username="kten001")
+        assert owner.instagram_id == "41593085177"
+        assert PostMedia.objects.filter(post_id="4035036114023448895").count() == 1
         mock_avatar_delay.assert_called_once_with(str(owner.uuid))
         mock_fetch.assert_not_called()
-        assert not Post.objects.exists()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_existing_owner_reuses_without_overwriting(self, mock_fetch):
-        existing = InstagramUserFactory(
-            instagram_id="59555261982",
-            username="wo.ai.ni.media",
-            full_name="Keep Existing Name",
-        )
+    def test_archive_raw_existing_post_returns_200_without_overwriting(
+        self,
+        mock_fetch,
+    ):
+        existing = PostFactory(id="4035036114023448895", caption="keep-me")
+
         response = self.client.post(
             self.url,
-            {
-                "raw": {
-                    "owner": {
-                        "id": "59555261982",
-                        "username": "wo.ai.ni.media",
-                        "fullName": "Changed Name",
-                    },
-                },
-            },
+            {"raw": self._raw_image_post_payload(caption="changed")},
             format="json",
         )
 
-        assert response.status_code == status.HTTP_202_ACCEPTED
-        assert response.data["owner"] == {
-            "uuid": str(existing.uuid),
-            "username": "wo.ai.ni.media",
-            "created": False,
-        }
+        assert response.status_code == status.HTTP_200_OK
+        assert response.data["id"] == existing.id
         existing.refresh_from_db()
-        assert existing.full_name == "Keep Existing Name"
+        assert existing.caption == "keep-me"
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_without_owner_returns_400(self, mock_fetch):
-        response = self.client.post(self.url, {"raw": {"id": "123"}}, format="json")
+    def test_archive_raw_rejects_missing_owner_or_unsupported_media_type(
+        self,
+        mock_fetch,
+    ):
+        missing_owner = self.client.post(
+            self.url,
+            {"raw": {"id": "123"}},
+            format="json",
+        )
+        assert missing_owner.status_code == status.HTTP_400_BAD_REQUEST
+        assert "owner" in missing_owner.data["raw"]
 
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
-        assert "owner" in response.data["raw"]
+        unsupported = self.client.post(
+            self.url,
+            {"raw": self._raw_image_post_payload(mediaType="story")},
+            format="json",
+        )
+        assert unsupported.status_code == status.HTTP_400_BAD_REQUEST
+        assert "mediaType" in unsupported.data["raw"]
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_blank_url_with_raw_saves_owner_and_returns_202(
+    def test_archive_raw_video_saves_post_and_handles_duplicate(self, mock_fetch):
+        payload = {
+            "source": "api_v1_media_info",
+            "pk": "4028064564506286393",
+            "mediaType": "video",
+            "productType": "clips",
+            "caption": "Video caption",
+            "owner": {"id": "79648247182", "username": "spritecook.ai"},
+            "media": [
+                {
+                    "index": 0,
+                    "mediaType": "video",
+                    "width": 1080,
+                    "height": 1920,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4",
+                },
+            ],
+        }
+
+        response = self.client.post(self.url, {"raw": payload}, format="json")
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["variant"] == Post.POST_VARIANT_VIDEO
+        assert (
+            response.data["media"][0]["media_url"]
+            == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
+        )
+        assert (
+            response.data["media"][0]["thumbnail_url"]
+            == "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg"
+        )
+
+        duplicate = self.client.post(self.url, {"raw": payload}, format="json")
+        assert duplicate.status_code == status.HTTP_200_OK
+        assert duplicate.data["id"] == "4028064564506286393"
+        mock_fetch.assert_not_called()
+
+    @patch("instagram.models.post.fetch_post_detail")
+    def test_archive_raw_carousel_saves_ordered_media_and_handles_duplicate(
+        self,
+        mock_fetch,
+    ):
+        payload = {
+            "source": "api_v1_media_info",
+            "pk": "4038962894859887720",
+            "mediaType": "carousel",
+            "productType": "carousel_container",
+            "caption": "Carousel caption",
+            "owner": {"id": "45374573700", "username": "openai"},
+            "media": [
+                {
+                    "index": 0,
+                    "mediaType": "image",
+                    "width": 1080,
+                    "height": 1080,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/slide0.jpg",
+                },
+                {
+                    "index": 1,
+                    "mediaType": "video",
+                    "width": 1912,
+                    "height": 1078,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover1.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/clip1.mp4",
+                },
+                {
+                    "index": 2,
+                    "mediaType": "video",
+                    "width": 1912,
+                    "height": 1078,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover2.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/clip2.mp4",
+                },
+            ],
+        }
+
+        response = self.client.post(self.url, {"raw": payload}, format="json")
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["variant"] == Post.POST_VARIANT_CAROUSEL
+        assert [item["media_url"] for item in response.data["media"]] == [
+            "https://instagram.fdps8-1.fna.fbcdn.net/slide0.jpg",
+            "https://instagram.fdps8-1.fna.fbcdn.net/clip1.mp4",
+            "https://instagram.fdps8-1.fna.fbcdn.net/clip2.mp4",
+        ]
+
+        duplicate = self.client.post(self.url, {"raw": payload}, format="json")
+        assert duplicate.status_code == status.HTTP_200_OK
+        mock_fetch.assert_not_called()
+
+    @patch("instagram.models.post.fetch_post_detail")
+    def test_archive_raw_unknown_media_type_and_composite_pk_succeeds(self, mock_fetch):
+        payload = {
+            "pk": "4035036114023448899_41593085177",
+            "mediaType": "unknown",
+            "owner": {"id": "41593085177", "username": "kten001"},
+            "media": [
+                {
+                    "mediaType": "unknown",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/clip.mp4",
+                },
+            ],
+        }
+
+        response = self.client.post(self.url, {"raw": payload}, format="json")
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["id"] == "4035036114023448899"
+        assert response.data["variant"] == Post.POST_VARIANT_VIDEO
+        mock_fetch.assert_not_called()
+
+    @patch("instagram.models.post.fetch_post_detail")
+    def test_archive_blank_url_with_raw_saves_post_and_returns_201(
         self,
         mock_fetch,
     ):
         response = self.client.post(
             self.url,
-            {"url": "", "raw": {"owner": {"id": "123", "username": "alice"}}},
+            {"url": "", "raw": self._raw_image_post_payload()},
             format="json",
         )
 
-        assert response.status_code == status.HTTP_202_ACCEPTED
-        assert response.data["owner"]["username"] == "alice"
-        assert response.data["owner"]["created"] is True
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.data["id"] == "4035036114023448895"
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
@@ -501,31 +632,26 @@ class PostArchiveViewTest(TestCase):
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         mock_fetch.assert_not_called()
 
-    @patch("instagram.tasks.user.auto_update_user_profile.delay")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_both_url_and_raw_archives_url(
+    def test_archive_both_url_and_raw_prefers_raw_without_calling_saveapi(
         self,
         mock_fetch,
-        mock_sync_profile,
     ):
-        mock_fetch.return_value = _saveapi_post_response()
-
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(
-                self.url,
-                {
-                    "url": "https://www.instagram.com/p/C_abc123/",
-                    "raw": {"owner": {"id": "123", "username": "alice"}},
-                },
-                format="json",
-            )
+        response = self.client.post(
+            self.url,
+            {
+                "url": "https://www.instagram.com/p/C_abc123/",
+                "raw": self._raw_image_post_payload(),
+            },
+            format="json",
+        )
 
         assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4027001720088057574"
-        mock_sync_profile.assert_called_once()
+        assert response.data["id"] == "4035036114023448895"
+        mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_raw_only_is_not_blocked_by_daily_url_archive_quota(self, mock_fetch):
+    def test_raw_is_enforced_by_daily_archive_quota(self, mock_fetch):
         author = InstagramUserFactory()
         posts = [PostFactory(user=author) for _ in range(100)]
         Post.history.filter(id__in=[p.id for p in posts]).update(
@@ -535,18 +661,18 @@ class PostArchiveViewTest(TestCase):
 
         response = self.client.post(
             self.url,
-            {"raw": {"owner": {"id": "123", "username": "alice"}}},
+            {"raw": self._raw_image_post_payload()},
             format="json",
         )
 
-        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
         mock_fetch.assert_not_called()
 
     def test_unauthenticated_raw_request_is_rejected(self):
         unauthenticated = APIClient()
         response = unauthenticated.post(
             self.url,
-            {"raw": {"owner": {"id": "123", "username": "alice"}}},
+            {"raw": self._raw_image_post_payload()},
             format="json",
         )
         assert response.status_code == status.HTTP_403_FORBIDDEN

@@ -112,7 +112,19 @@ class TestCreatePostSerializer(TestCase):
     def _valid_raw(self):
         return {
             "source": "api_v1_media_info",
+            "pk": "4035036114023448895",
+            "mediaType": "image",
             "owner": {"id": "123", "username": "alice"},
+            "media": [
+                {
+                    "index": 0,
+                    "id": "4035036114023448895_123",
+                    "mediaType": "image",
+                    "width": 3072,
+                    "height": 4096,
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
         }
 
     def test_valid_with_url_only(self):
@@ -127,8 +139,15 @@ class TestCreatePostSerializer(TestCase):
     def test_valid_with_raw_only_preserves_extra_keys(self):
         serializer = CreatePostSerializer(data={"raw": self._valid_raw()})
         assert serializer.is_valid(), serializer.errors
-        assert serializer.validated_data["raw"]["source"] == "api_v1_media_info"
-        assert serializer.validated_data["raw"]["owner"]["username"] == "alice"
+        raw = serializer.validated_data["raw"]
+        assert raw["source"] == "api_v1_media_info"
+        assert raw["pk"] == "4035036114023448895"
+        assert raw["owner"]["username"] == "alice"
+        assert raw["media"][0]["id"] == "4035036114023448895_123"
+        assert (
+            raw["media"][0]["imageUrl"]
+            == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
+        )
 
     def test_valid_with_both_url_and_raw(self):
         serializer = CreatePostSerializer(
@@ -160,6 +179,261 @@ class TestCreatePostSerializer(TestCase):
         )
         assert not missing_username.is_valid()
         assert "username" in missing_username.errors["raw"]["owner"]
+
+    def test_invalid_when_raw_pk_is_missing_or_malformed(self):
+        for bad_pk in (None, "", True, "123/456", "ai-search", "123\x00456", "1" * 51):
+            raw = self._valid_raw()
+            raw["pk"] = bad_pk
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert not serializer.is_valid()
+            assert "pk" in serializer.errors["raw"]
+
+    def test_invalid_when_raw_media_type_is_unsupported(self):
+        for media_type in (None, "story", "bogus", [], {}):
+            raw = self._valid_raw()
+            raw["mediaType"] = media_type
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert not serializer.is_valid()
+            assert "mediaType" in serializer.errors["raw"]
+
+    def test_invalid_when_raw_media_is_not_single_image_item(self):
+        raw = self._valid_raw()
+        for bad_media in ([], [raw["media"][0], raw["media"][0]], "bad"):
+            candidate = {**raw, "media": bad_media}
+            serializer = CreatePostSerializer(data={"raw": candidate})
+            assert not serializer.is_valid()
+            assert "media" in serializer.errors["raw"]
+
+        missing_image_url = {
+            **raw,
+            "media": [{"index": 0, "mediaType": "image"}],
+        }
+        serializer = CreatePostSerializer(data={"raw": missing_image_url})
+        assert not serializer.is_valid()
+        assert "imageUrl" in serializer.errors["raw"]["media"][0]
+
+    def test_valid_with_raw_video_with_and_without_cover(self):
+        for product_type, cover in (
+            ("clips", "https://cdn.example.com/c.jpg"),
+            ("igtv", None),
+        ):
+            raw = {
+                "source": "api_v1_media_info",
+                "pk": "4028064564506286393",
+                "mediaType": "video",
+                "productType": product_type,
+                "owner": {"id": "79648247182", "username": "spritecook.ai"},
+                "media": [
+                    {
+                        "index": 0,
+                        "mediaType": "video",
+                        "width": 1080,
+                        "height": 1920,
+                        "imageUrl": cover,
+                        "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/v.mp4",
+                    },
+                ],
+            }
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert serializer.is_valid(), serializer.errors
+            validated_media = serializer.validated_data["raw"]["media"][0]
+            assert validated_media["mediaType"] == "video"
+            assert validated_media["imageUrl"] == (cover or "")
+            assert (
+                validated_media["videoUrl"]
+                == "https://instagram.fdps8-1.fna.fbcdn.net/v.mp4"
+            )
+
+    def test_invalid_raw_video_cases(self):
+        base_video = {
+            "pk": "4028064564506286393",
+            "mediaType": "video",
+            "owner": {"id": "79648247182", "username": "spritecook.ai"},
+            "media": [
+                {
+                    "index": 0,
+                    "mediaType": "video",
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+                    "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/v.mp4",
+                },
+            ],
+        }
+        for bad_video_url in (None, ""):
+            raw = {
+                **base_video,
+                "media": [{**base_video["media"][0], "videoUrl": bad_video_url}],
+            }
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert not serializer.is_valid()
+            assert "videoUrl" in serializer.errors["raw"]["media"][0]
+
+        multi_item = {
+            **base_video,
+            "media": [base_video["media"][0], base_video["media"][0]],
+        }
+        serializer = CreatePostSerializer(data={"raw": multi_item})
+        assert not serializer.is_valid()
+        assert "media" in serializer.errors["raw"]
+
+        mismatched = {
+            **base_video,
+            "media": [
+                {
+                    "index": 0,
+                    "mediaType": "image",
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+                },
+            ],
+        }
+        serializer = CreatePostSerializer(data={"raw": mismatched})
+        assert not serializer.is_valid()
+        assert "media" in serializer.errors["raw"]
+
+    def test_single_post_inherits_top_level_type_when_item_is_unknown(self):
+        raw = {
+            "pk": "4028064564506286393",
+            "mediaType": "video",
+            "owner": {"id": "123", "username": "alice"},
+            "media": [
+                {
+                    "mediaType": "unknown",
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+                    "videoUrl": None,
+                },
+            ],
+        }
+        serializer = CreatePostSerializer(data={"raw": raw})
+        assert not serializer.is_valid()
+        assert "videoUrl" in serializer.errors["raw"]["media"][0]
+
+    def test_valid_carousel_all_video_all_image_mixed_and_single_item(self):
+        image_slide = {
+            "index": 0,
+            "mediaType": "image",
+            "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+        }
+        video_slide = {
+            "index": 1,
+            "mediaType": "video",
+            "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+            "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/clip.mp4",
+        }
+        cases = (
+            [video_slide, {**video_slide, "index": 2}],
+            [image_slide, {**image_slide, "index": 1}],
+            [image_slide, video_slide],
+            [image_slide],
+        )
+        for media in cases:
+            raw = {
+                "pk": "4038962894859887720",
+                "mediaType": "carousel",
+                "owner": {"id": "45374573700", "username": "openai"},
+                "media": media,
+            }
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert serializer.is_valid(), serializer.errors
+            assert serializer.validated_data["raw"]["mediaType"] == "carousel"
+
+    def test_invalid_carousel_cases_and_sparse_error_dict(self):
+        valid_image = {
+            "index": 0,
+            "mediaType": "image",
+            "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+        }
+        bad_slide_two = {
+            "pk": "4038962894859887720",
+            "mediaType": "carousel",
+            "owner": {"id": "45374573700", "username": "openai"},
+            "media": [
+                valid_image,
+                {
+                    "index": 1,
+                    "mediaType": "video",
+                    "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg",
+                },
+            ],
+        }
+        serializer = CreatePostSerializer(data={"raw": bad_slide_two})
+        assert not serializer.is_valid()
+        media_errors = serializer.errors["raw"]["media"]
+        assert 0 not in media_errors
+        assert "videoUrl" in media_errors[1]
+
+        for bad_media in ([valid_image, "bad"], [], [valid_image] * 51):
+            raw = {
+                "pk": "4038962894859887720",
+                "mediaType": "carousel",
+                "owner": {"id": "45374573700", "username": "openai"},
+                "media": bad_media,
+            }
+            res = CreatePostSerializer(data={"raw": raw})
+            assert not res.is_valid()
+            assert "media" in res.errors["raw"]
+
+    def test_unknown_media_type_is_inferred_from_media_items(self):
+        image_slide = {
+            "mediaType": "unknown",
+            "imageUrl": "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg",
+        }
+        video_slide = {
+            "mediaType": "unknown",
+            "imageUrl": None,
+            "videoUrl": "https://instagram.fdps8-1.fna.fbcdn.net/clip.mp4",
+        }
+
+        for media, expected_type in (
+            ([image_slide], "image"),
+            ([video_slide], "video"),
+            ([image_slide, video_slide], "carousel"),
+        ):
+            raw = {
+                "pk": "4035036114023448895",
+                "mediaType": "unknown",
+                "owner": {"id": "123", "username": "alice"},
+                "media": media,
+            }
+            serializer = CreatePostSerializer(data={"raw": raw})
+            assert serializer.is_valid(), serializer.errors
+            assert serializer.validated_data["raw"]["mediaType"] == expected_type
+
+        empty_urls = {
+            "pk": "4035036114023448895",
+            "mediaType": "unknown",
+            "owner": {"id": "123", "username": "alice"},
+            "media": [{"mediaType": "unknown", "imageUrl": "", "videoUrl": ""}],
+        }
+        serializer = CreatePostSerializer(data={"raw": empty_urls})
+        assert not serializer.is_valid()
+        assert "imageUrl" in serializer.errors["raw"]["media"][0]
+
+    def test_pk_with_user_suffix_normalizes_and_rejects_malformed_suffix(self):
+        raw = self._valid_raw()
+        raw["pk"] = "4035036114023448895_41593085177"
+        serializer = CreatePostSerializer(data={"raw": raw})
+        assert serializer.is_valid(), serializer.errors
+        assert serializer.validated_data["raw"]["pk"] == "4035036114023448895"
+
+        for bad_pk in ("123_abc", "123_456_789", "_123", "123_"):
+            bad = {**raw, "pk": bad_pk}
+            res = CreatePostSerializer(data={"raw": bad})
+            assert not res.is_valid()
+            assert "pk" in res.errors["raw"]
+
+    def test_url_exceeding_max_media_url_length_fails(self):
+        raw = self._valid_raw()
+        too_long = "https://cdn.example.com/" + ("a" * 2500)
+        raw["media"][0]["imageUrl"] = too_long
+        serializer = CreatePostSerializer(data={"raw": raw})
+        assert not serializer.is_valid()
+        assert "imageUrl" in serializer.errors["raw"]["media"][0]
+
+    def test_allows_null_index_and_media_type_on_media_item(self):
+        raw = self._valid_raw()
+        raw["media"][0]["index"] = None
+        raw["media"][0]["mediaType"] = None
+        serializer = CreatePostSerializer(data={"raw": raw})
+        assert serializer.is_valid(), serializer.errors
 
     def test_blank_or_null_url_with_valid_raw_normalizes_url_to_none(self):
         for url in (None, "", "   "):

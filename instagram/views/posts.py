@@ -24,7 +24,6 @@ from core.utils.saveapi import SaveAPIError
 from core.utils.view_tracking import get_client_ip
 from core.utils.view_tracking import should_count_view
 from instagram.models import Post
-from instagram.models import User as InstagramUser
 from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
 from instagram.paginations import PostSimilarPageNumberPagination
@@ -80,43 +79,39 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        url = serializer.validated_data.get("url")
-        raw = serializer.validated_data.get("raw")
+        time_threshold = timezone.now() - timedelta(hours=24)
+        archived_post_ids = Post.history.filter(
+            Q(history_user=request.user)
+            & Q(history_date__gte=time_threshold)
+            & Q(history_type="+"),
+        ).values_list("id", flat=True)
+        recent_archives = Post.objects.filter(id__in=archived_post_ids).count()
 
-        if url:
-            time_threshold = timezone.now() - timedelta(hours=24)
-            archived_post_ids = Post.history.filter(
-                Q(history_user=request.user)
-                & Q(history_date__gte=time_threshold)
-                & Q(history_type="+"),
-            ).values_list("id", flat=True)
-            recent_archives = Post.objects.filter(id__in=archived_post_ids).count()
-
-            if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
-                limit = self.MAX_POST_ARCHIVES_PER_DAY
-                return Response(
-                    {
-                        "detail": (
-                            f"You have reached the limit of {limit} post archives "
-                            "in the last 24 hours. Please try again later."
-                        ),
-                    },
-                    status=status.HTTP_429_TOO_MANY_REQUESTS,
-                )
-            return self._archive_from_url_response(request, url)
-
-        owner, created = InstagramUser.get_or_create_from_raw(raw)
-        return Response(
-            {
-                "detail": "Owner saved.",
-                "owner": {
-                    "uuid": str(owner.uuid),
-                    "username": owner.username,
-                    "created": created,
+        if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
+            limit = self.MAX_POST_ARCHIVES_PER_DAY
+            return Response(
+                {
+                    "detail": (
+                        f"You have reached the limit of {limit} post archives "
+                        "in the last 24 hours. Please try again later."
+                    ),
                 },
-            },
-            status=status.HTTP_202_ACCEPTED,
-        )
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        raw = serializer.validated_data.get("raw")
+        url = serializer.validated_data.get("url")
+
+        if raw is not None:
+            post, created = Post.archive_from_instagram_raw(raw)
+            loaded_post = Post.detail_queryset().get(pk=post.pk)
+            data = PostDetailSerializer(loaded_post, context={"request": request}).data
+            return Response(
+                data,
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            )
+
+        return self._archive_from_url_response(request, url)
 
     def _archive_from_url_response(self, request, url: str) -> Response:
         try:
