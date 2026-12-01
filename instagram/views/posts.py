@@ -44,7 +44,7 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     serializer_class = PostListSerializer
     pagination_class = PostCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
-    MAX_POST_ARCHIVES_PER_DAY = 100
+    MAX_POST_ARCHIVES_PER_DAY = 1000
 
     filter_backends = [
         filters.SearchFilter,
