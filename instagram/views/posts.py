@@ -28,7 +28,7 @@ from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
 from instagram.paginations import PostSimilarPageNumberPagination
 from instagram.schemas import post_archive_schema
-from instagram.serializers.posts import PostArchiveSerializer
+from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
@@ -57,9 +57,9 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     ordering = "-post_created_at"
 
     def get_serializer_class(self):
-        """Use PostArchiveSerializer for POST and PostListSerializer for GET."""
+        """Use CreatePostSerializer for POST and PostListSerializer for GET."""
         if self.request.method == "POST":
-            return PostArchiveSerializer
+            return CreatePostSerializer
         return PostListSerializer
 
     def get_throttles(self):
@@ -76,6 +76,9 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         return super().post(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
         time_threshold = timezone.now() - timedelta(hours=24)
         archived_post_ids = Post.history.filter(
             Q(history_user=request.user)
@@ -96,12 +99,19 @@ class PostListView(CachedListMixin, ListCreateAPIView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        return self._archive_from_url_response(
-            request,
-            serializer.validated_data["url"],
-        )
+        raw = serializer.validated_data.get("raw")
+        url = serializer.validated_data.get("url")
+
+        if raw is not None:
+            post, created = Post.archive_from_instagram_raw(raw)
+            loaded_post = Post.detail_queryset().get(pk=post.pk)
+            data = PostDetailSerializer(loaded_post, context={"request": request}).data
+            return Response(
+                data,
+                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+            )
+
+        return self._archive_from_url_response(request, url)
 
     def _archive_from_url_response(self, request, url: str) -> Response:
         try:

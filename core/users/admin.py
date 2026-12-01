@@ -16,6 +16,8 @@ from django_celery_beat.models import CrontabSchedule
 from django_celery_beat.models import IntervalSchedule
 from django_celery_beat.models import PeriodicTask
 from django_celery_beat.models import SolarSchedule
+from rest_framework.authtoken.admin import TokenAdmin as BaseTokenAdmin
+from rest_framework.authtoken.models import TokenProxy
 from unfold.admin import ModelAdmin
 from unfold.forms import AdminPasswordChangeForm
 from unfold.forms import UserChangeForm
@@ -33,6 +35,7 @@ if settings.DJANGO_ADMIN_FORCE_ALLAUTH:
 
 admin.site.unregister(Group)
 admin.site.unregister(EmailAddress)
+admin.site.unregister(TokenProxy)
 
 
 @admin.register(User)
@@ -63,6 +66,11 @@ class UserAdmin(auth_admin.UserAdmin, ModelAdmin):
 
 @admin.register(Group)
 class GroupAdmin(BaseGroupAdmin, ModelAdmin):
+    pass
+
+
+@admin.register(TokenProxy)
+class TokenAdmin(BaseTokenAdmin, ModelAdmin):
     pass
 
 

@@ -27,12 +27,17 @@ from instagram.models.mixins import ViewCountMixin
 from instagram.models.story import Story
 from instagram.models.story import is_video_filename
 from instagram.models.user import User
+from instagram.utils import build_raw_post_media_fields
 from instagram.utils import download_file_from_url
 from instagram.utils import extract_video_frame
 from instagram.utils import generate_blur_data_url_from_image
 from instagram.utils import get_media_size
 from instagram.utils import normalize_instagram_post_url
+from instagram.utils import parse_raw_post_created_at
+from instagram.utils import positive_int
+from instagram.utils import resolve_raw_post_variant
 from instagram.utils import shortcode_to_media_id
+from instagram.utils import strip_nul_bytes
 from instagram.utils import validate_instagram_username
 
 logger = logging.getLogger(__name__)
@@ -61,18 +66,6 @@ NEEDS_POST_MEDIA = Q(
 
 # PostMedia rows whose stored media file has no thumbnail yet.
 NEEDS_MEDIA_THUMBNAIL = Q(media__gt="") & (Q(thumbnail="") | Q(thumbnail__isnull=True))
-
-
-def _positive_int(value):
-    """Return value as an int if it is a positive number, else None.
-
-    SaveAPI sends sizes as ints, numeric strings or 0 when unknown.
-    """
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return None
-    return number if number > 0 else None
 
 
 class Post(InstagramModerationMixin, ViewCountMixin):
@@ -259,8 +252,8 @@ class Post(InstagramModerationMixin, ViewCountMixin):
                     reference=str(index),
                     media_url=url,
                     thumbnail_url=url if media.get("type") == "image" else "",
-                    width=_positive_int(media.get("width")),
-                    height=_positive_int(media.get("height")),
+                    width=positive_int(media.get("width")),
+                    height=positive_int(media.get("height")),
                 ),
             )
         PostMedia.objects.bulk_create(items, ignore_conflicts=True)
@@ -454,6 +447,72 @@ class Post(InstagramModerationMixin, ViewCountMixin):
 
         return post, created
 
+    @classmethod
+    def archive_from_instagram_raw(cls, raw_data):
+        """Save an Instagram post (image, video, or carousel), owner, and media.
+
+        Args:
+            raw_data (dict): Validated raw post payload from CreatePostSerializer.
+
+        Returns:
+            tuple: (Post, created) where created is True when a new post was saved.
+        """
+        post_id = raw_data["pk"]
+        existing = cls.objects.filter(id=post_id).first()
+        if existing is not None:
+            return existing, False
+
+        media_items = raw_data["media"]
+        first_media = media_items[0]
+        first_image_url = first_media.get("imageUrl") or ""
+        first_video_url = first_media.get("videoUrl") or ""
+        thumbnail_url = first_image_url or first_video_url
+
+        width = positive_int(first_media.get("width"))
+        height = positive_int(first_media.get("height"))
+
+        # If the first media item has no width or height, try to read them from the top-level dimensions.  # noqa: E501
+        if width is None and height is None:
+            dimensions = raw_data.get("dimensions")
+            if isinstance(dimensions, dict):
+                width = positive_int(dimensions.get("width"))
+                height = positive_int(dimensions.get("height"))
+
+        raw_caption = raw_data.get("caption")
+        caption = (
+            raw_caption.replace("\x00", "") if isinstance(raw_caption, str) else ""
+        )
+
+        defaults = {
+            "variant": resolve_raw_post_variant(
+                raw_data.get("mediaType"),
+                media_items,
+            ),
+            "caption": caption,
+            "thumbnail_url": thumbnail_url,
+            "width": width,
+            "height": height,
+            "raw_data": strip_nul_bytes(raw_data),
+        }
+        post_created_at = parse_raw_post_created_at(raw_data)
+        if post_created_at is not None:
+            defaults["post_created_at"] = post_created_at
+
+        with transaction.atomic():
+            owner, _ = User.get_or_create_from_raw(raw_data)
+            defaults["user"] = owner
+            post, created = cls.objects.get_or_create(id=post_id, defaults=defaults)
+            if created:
+                PostMedia.objects.bulk_create(
+                    [
+                        PostMedia(post=post, **fields)
+                        for fields in build_raw_post_media_fields(media_items)
+                    ],
+                    ignore_conflicts=True,
+                )
+
+        return post, created
+
 
 class PostMedia(models.Model):
     post = models.ForeignKey(Post, on_delete=models.CASCADE)
@@ -504,7 +563,7 @@ class PostMedia(models.Model):
             return None
 
         fields = {}
-        width, height = (_positive_int(size) for size in get_media_size(content))
+        width, height = (positive_int(size) for size in get_media_size(content))
         if width and height:
             fields = {"width": width, "height": height}
 
