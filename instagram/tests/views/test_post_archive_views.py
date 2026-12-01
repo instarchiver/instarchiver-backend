@@ -17,8 +17,8 @@ from instagram.models import PostMedia
 from instagram.models import User as InstagramUser
 from instagram.tests.factories import InstagramUserFactory
 from instagram.tests.factories import PostFactory
-from instagram.throttles import PostArchiveRateThrottle
 from instagram.utils import shortcode_to_media_id
+from instagram.views.posts import PostListView
 
 
 def _saveapi_post_response(**overrides):
@@ -312,10 +312,11 @@ class PostArchiveViewTest(TestCase):
         assert response.status_code == status.HTTP_201_CREATED
         assert response.data["caption"] == "helloworld"
 
+    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
     @patch("instagram.models.post.fetch_post_detail")
-    def test_daily_quota_of_100_posts_is_enforced_per_user(self, mock_fetch):
+    def test_daily_archive_quota_is_enforced_per_user(self, mock_fetch):
         author = InstagramUserFactory()
-        posts = [PostFactory(user=author) for _ in range(100)]
+        posts = [PostFactory(user=author) for _ in range(3)]
         Post.history.filter(id__in=[p.id for p in posts]).update(
             history_user=self.django_user,
             history_date=timezone.now() - timedelta(hours=1),
@@ -323,7 +324,7 @@ class PostArchiveViewTest(TestCase):
 
         response = self.client.post(
             self.url,
-            {"url": "https://www.instagram.com/p/Quota101/"},
+            {"url": "https://www.instagram.com/p/QuotaOver/"},
             format="json",
         )
         assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
@@ -343,38 +344,6 @@ class PostArchiveViewTest(TestCase):
             format="json",
         )
         assert other_resp.status_code == status.HTTP_201_CREATED
-
-    def test_request_rate_throttle_rejects_excessive_post_requests_but_not_get(self):
-        with (
-            patch.object(
-                PostArchiveRateThrottle,
-                "get_rate",
-                return_value="2/day",
-            ),
-            patch("instagram.models.post.fetch_post_detail") as mock_fetch,
-        ):
-            mock_fetch.side_effect = SaveAPIError(
-                "NOT_FOUND",
-                "missing",
-                status_code=404,
-            )
-            for _ in range(2):
-                resp = self.client.post(
-                    self.url,
-                    {"url": "https://www.instagram.com/share/Fake1/"},
-                    format="json",
-                )
-                assert resp.status_code == status.HTTP_404_NOT_FOUND
-
-            throttled = self.client.post(
-                self.url,
-                {"url": "https://www.instagram.com/share/Fake2/"},
-                format="json",
-            )
-            assert throttled.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-
-            get_resp = self.client.get(self.url)
-            assert get_resp.status_code == status.HTTP_200_OK
 
     @patch("instagram.models.user.User.update_posts_from_api_async")
     @patch("instagram.models.user.fetch_user_profile")
@@ -650,10 +619,11 @@ class PostArchiveViewTest(TestCase):
         assert response.data["id"] == "4035036114023448895"
         mock_fetch.assert_not_called()
 
+    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
     @patch("instagram.models.post.fetch_post_detail")
     def test_raw_is_enforced_by_daily_archive_quota(self, mock_fetch):
         author = InstagramUserFactory()
-        posts = [PostFactory(user=author) for _ in range(100)]
+        posts = [PostFactory(user=author) for _ in range(3)]
         Post.history.filter(id__in=[p.id for p in posts]).update(
             history_user=self.django_user,
             history_date=timezone.now() - timedelta(hours=1),

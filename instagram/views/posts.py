@@ -32,7 +32,6 @@ from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
-from instagram.throttles import PostArchiveRateThrottle
 from instagram.views.mixins import CachedListMixin
 
 logger = logging.getLogger(__name__)
@@ -61,12 +60,6 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         if self.request.method == "POST":
             return CreatePostSerializer
         return PostListSerializer
-
-    def get_throttles(self):
-        """Apply archive rate throttle to POST requests only."""
-        if self.request.method == "POST":
-            return [PostArchiveRateThrottle()]
-        return []
 
     def get_queryset(self):
         return Post.detail_queryset().order_by("-created_at")
