@@ -1,15 +1,25 @@
+import logging
+from datetime import timedelta
+
 from django.db.models import Exists
 from django.db.models import OuterRef
 from django.db.models import Prefetch
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
+from kombu.exceptions import OperationalError
 from pgvector.django import L2Distance
 from rest_framework import filters
+from rest_framework import status
 from rest_framework.generics import ListAPIView
+from rest_framework.generics import ListCreateAPIView
 from rest_framework.generics import RetrieveAPIView
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
+from rest_framework.response import Response
 
+from archive_requests.models import StoryArchiveRequest
+from archive_requests.tasks import process_story_archive_request
 from core.utils.view_tracking import get_client_ip
 from core.utils.view_tracking import should_count_view
 from instagram.constants import DETAIL_USER_DEFERRED
@@ -19,10 +29,14 @@ from instagram.models import Story
 from instagram.models import User as InstagramUser
 from instagram.paginations import StoryCursorPagination
 from instagram.paginations import StorySimilarPageNumberPagination
+from instagram.schemas import story_archive_schema
+from instagram.serializers.stories import CreateStorySerializer
 from instagram.serializers.stories import StoryDetailSerializer
 from instagram.serializers.stories import StoryListSerializer
 from instagram.tasks.story import increment_story_view_count
 from instagram.views.mixins import CachedListMixin
+
+logger = logging.getLogger(__name__)
 
 
 def _annotated_users():
@@ -39,11 +53,12 @@ def _annotated_users():
     )
 
 
-class StoryListView(CachedListMixin, ListAPIView):
+class StoryListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "story_list"
     serializer_class = StoryListSerializer
     pagination_class = StoryCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
+    MAX_STORY_ARCHIVES_PER_DAY = 1000
 
     filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ["user__username", "user__full_name", "user__biography"]
@@ -55,6 +70,72 @@ class StoryListView(CachedListMixin, ListAPIView):
             Story.objects.only(*STORY_FIELDS)
             .prefetch_related(Prefetch("user", queryset=users))
             .order_by("-created_at")
+        )
+
+    def get_serializer_class(self):
+        """Use CreateStorySerializer for POST and StoryListSerializer for GET."""
+        if self.request.method == "POST":
+            return CreateStorySerializer
+        return StoryListSerializer
+
+    @story_archive_schema
+    def post(self, request, *args, **kwargs):
+        return super().post(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        """Validate the payload and queue it for archiving.
+
+        The story is saved by the process_story_archive_request Celery task, so
+        the response only carries the id and status of the logged request.
+        """
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        since = timezone.now() - timedelta(hours=24)
+        recent_archives = StoryArchiveRequest.count_recent_archives(request.user, since)
+        if recent_archives >= self.MAX_STORY_ARCHIVES_PER_DAY:
+            StoryArchiveRequest.log(
+                request,
+                data,
+                status=StoryArchiveRequest.STATUS_REJECTED,
+                response_status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+            limit = self.MAX_STORY_ARCHIVES_PER_DAY
+            return Response(
+                {
+                    "detail": (
+                        f"You have reached the limit of {limit} story archives "
+                        "in the last 24 hours. Please try again later."
+                    ),
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
+
+        archive_request = StoryArchiveRequest.log(
+            request,
+            data,
+            status=StoryArchiveRequest.STATUS_PENDING,
+            response_status_code=status.HTTP_202_ACCEPTED,
+        )
+        try:
+            process_story_archive_request.delay(archive_request.pk, data)
+        except OperationalError as exc:
+            logger.exception(
+                "Could not queue story archive request %s",
+                archive_request.pk,
+            )
+            archive_request.response_status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            archive_request.save(update_fields=["response_status_code", "updated_at"])
+            archive_request.mark_failed(exc, error_code="BROKER_UNAVAILABLE")
+            return Response(
+                {"detail": "Story archiving service is temporarily unavailable."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {"id": archive_request.pk, "status": archive_request.status},
+            status=status.HTTP_202_ACCEPTED,
         )
 
 

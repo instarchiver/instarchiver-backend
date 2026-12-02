@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from celery import chain
 from celery import shared_task
 from django.db.models import Q
 from django.utils import timezone
@@ -142,6 +143,34 @@ def generate_post_media_thumbnail(self, post_media_id):
         dict: success (bool), post_media_id and generated (bool)
     """
     return PostMedia.generate_thumbnail_by_id(post_media_id)
+
+
+def queue_post_pipeline(post_id):
+    """Queue the tasks a newly archived post needs, each after the one it needs.
+
+    The post thumbnail is downloaded, processed and then embedded. Each
+    PostMedia row is downloaded and then gets its thumbnail. The chains use
+    immutable signatures, so no task gets the previous task's result. When a
+    step raises, the rest of its chain is dropped and the periodic tasks pick
+    the post up on a later run.
+
+    Args:
+        post_id (str): primary key of the post
+    """
+    chain(
+        download_post_thumbnail_from_url.si(post_id),
+        process_post_thumbnail.si(post_id),
+        generate_post_embedding.si(post_id),
+    ).apply_async()
+    post_media_ids = PostMedia.objects.filter(post_id=post_id).values_list(
+        "pk",
+        flat=True,
+    )
+    for post_media_id in post_media_ids:
+        chain(
+            download_post_media_from_url.si(post_media_id),
+            generate_post_media_thumbnail.si(post_media_id),
+        ).apply_async()
 
 
 # ---------------------------------------------------------------------------

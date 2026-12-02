@@ -12,12 +12,14 @@ from rest_framework import status as drf_status
 from core.utils.saveapi import SaveAPIError
 from core.utils.view_tracking import get_client_ip
 from instagram.models import Post
+from instagram.models import Story
 
 MAX_PAYLOAD_LENGTH = 64 * 1024
+MAX_URL_LENGTH = 2048
 
 
-class PostArchiveRequest(models.Model):
-    """One POST /instagram/posts/ request that passed validation."""
+class ArchiveRequest(models.Model):
+    """Fields and helpers shared by the post and story archive request logs."""
 
     STATUS_REJECTED = "rejected"
     STATUS_PENDING = "pending"
@@ -33,15 +35,8 @@ class PostArchiveRequest(models.Model):
         (STATUS_FAILED, "Failed"),
     ]
 
-    user = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="post_archive_requests",
-    )
     payload = models.TextField(blank=True)
-    url = models.CharField(max_length=2048, blank=True)
+    url = models.CharField(max_length=MAX_URL_LENGTH, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     status = models.CharField(
         max_length=20,
@@ -49,13 +44,6 @@ class PostArchiveRequest(models.Model):
         default=STATUS_PENDING,
     )
     response_status_code = models.PositiveSmallIntegerField(null=True, blank=True)
-    post = models.ForeignKey(
-        "instagram.Post",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="archive_requests",
-    )
     created = models.BooleanField(null=True, blank=True)
     error_code = models.CharField(max_length=50, blank=True)
     error_message = models.TextField(blank=True)
@@ -64,24 +52,31 @@ class PostArchiveRequest(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
+        abstract = True
         ordering = ["-created_at"]
-        verbose_name = "Post Archive Request"
-        verbose_name_plural = "Post Archive Requests"
-        indexes = [
-            models.Index(fields=["user", "-created_at"]),
-            models.Index(fields=["status"]),
-        ]
 
     def __str__(self):
-        return f"Post archive request {self.pk} - {self.status}"
+        return f"{str(self._meta.verbose_name).capitalize()} {self.pk} - {self.status}"
+
+    @staticmethod
+    def url_from(data):
+        """Return the URL to log for a request.
+
+        Args:
+            data (dict): serializer validated_data
+
+        Returns:
+            str: URL, or an empty string
+        """
+        raise NotImplementedError
 
     @classmethod
     def log(cls, request, data, *, status, response_status_code):
-        """Save a row for a validated POST /instagram/posts/ request.
+        """Save a row for a validated archive request.
 
         Args:
             request (rest_framework.request.Request): the incoming request
-            data (dict): CreatePostSerializer validated_data
+            data (dict): serializer validated_data
             status (str): one of the STATUS_* values
             response_status_code (int): HTTP status sent back to the client
 
@@ -96,11 +91,12 @@ class PostArchiveRequest(models.Model):
             # The left-most X-Forwarded-For entry is client controlled.
             ip_address = None
 
-        return cls.objects.create(
+        # user is declared on each concrete child.
+        return cls._default_manager.create(  # type: ignore[misc]
             user=request.user,
             # ASCII-only JSON, so NUL bytes and lone surrogates can't break the insert.
             payload=json.dumps(request.data, default=str)[:MAX_PAYLOAD_LENGTH],
-            url=data.get("url") or "",
+            url=cls.url_from(data),
             ip_address=ip_address,
             status=status,
             response_status_code=response_status_code,
@@ -111,7 +107,7 @@ class PostArchiveRequest(models.Model):
         """Count the user's requests since a time that use up the daily quota.
 
         Queued and running requests count, and so do finished ones that saved a
-        new post. Rejected, failed and already-archived requests don't.
+        new post or story. Rejected, failed and already-archived requests don't.
 
         Args:
             user (core.users.models.User): the requesting user
@@ -120,29 +116,12 @@ class PostArchiveRequest(models.Model):
         Returns:
             int: number of matching requests
         """
-        return cls.objects.filter(
+        return cls._default_manager.filter(  # type: ignore[misc]
             Q(status__in=[cls.STATUS_PENDING, cls.STATUS_PROCESSING])
             | Q(status=cls.STATUS_SUCCESS, created=True),
             user=user,
             created_at__gte=since,
         ).count()
-
-    def process(self, data):
-        """Archive the post and mark the row as success.
-
-        Args:
-            data (dict): CreatePostSerializer validated_data, with url or raw
-        """
-        raw = data.get("raw")
-        if raw is not None:
-            post, created = Post.archive_from_instagram_raw(raw)
-        else:
-            post, created = Post.archive_from_url(data["url"])
-
-        self.post = post
-        self.created = created
-        self.status = self.STATUS_SUCCESS
-        self.save(update_fields=["post", "created", "status", "updated_at"])
 
     def set_status(self, status):
         """Save a new status, for example pending again before a retry.
@@ -164,6 +143,98 @@ class PostArchiveRequest(models.Model):
         self.error_code = error_code or error_code_for(exc)
         self.error_message = str(exc)
         self.save(update_fields=["status", "error_code", "error_message", "updated_at"])
+
+
+class PostArchiveRequest(ArchiveRequest):
+    """One POST /instagram/posts/ request that passed validation."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="post_archive_requests",
+    )
+    post = models.ForeignKey(
+        "instagram.Post",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="archive_requests",
+    )
+
+    class Meta(ArchiveRequest.Meta):
+        verbose_name = "Post Archive Request"
+        verbose_name_plural = "Post Archive Requests"
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+            models.Index(fields=["status"]),
+        ]
+
+    @staticmethod
+    def url_from(data):
+        return data.get("url") or ""
+
+    def process(self, data):
+        """Archive the post and mark the row as success.
+
+        Args:
+            data (dict): CreatePostSerializer validated_data, with url or raw
+        """
+        raw = data.get("raw")
+        if raw is not None:
+            post, created = Post.archive_from_instagram_raw(raw)
+        else:
+            post, created = Post.archive_from_url(data["url"])
+
+        self.post = post
+        self.created = created
+        self.status = self.STATUS_SUCCESS
+        self.save(update_fields=["post", "created", "status", "updated_at"])
+
+
+class StoryArchiveRequest(ArchiveRequest):
+    """One POST /instagram/stories/ request that passed validation."""
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="story_archive_requests",
+    )
+    story = models.ForeignKey(
+        "instagram.Story",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="archive_requests",
+    )
+
+    class Meta(ArchiveRequest.Meta):
+        verbose_name = "Story Archive Request"
+        verbose_name_plural = "Story Archive Requests"
+        indexes = [
+            models.Index(fields=["user", "-created_at"]),
+            models.Index(fields=["status"]),
+        ]
+
+    @staticmethod
+    def url_from(data):
+        url = data["raw"].get("url")
+        return url[:MAX_URL_LENGTH] if isinstance(url, str) else ""
+
+    def process(self, data):
+        """Archive the story and mark the row as success.
+
+        Args:
+            data (dict): CreateStorySerializer validated_data
+        """
+        story, created = Story.archive_from_instagram_raw(data["raw"])
+        self.story = story
+        self.created = created
+        self.status = self.STATUS_SUCCESS
+        self.save(update_fields=["story", "created", "status", "updated_at"])
 
 
 def error_code_for(exc):  # noqa: PLR0911

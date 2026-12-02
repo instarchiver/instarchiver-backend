@@ -89,7 +89,10 @@ class PostArchiveViewTest(TestCase):
         assert response.status_code == status.HTTP_202_ACCEPTED
         mock_delay.assert_called_once()
         args = json.loads(json.dumps(mock_delay.call_args.args))
-        with self.captureOnCommitCallbacks(execute=True):
+        with (
+            patch("archive_requests.tasks.queue_post_pipeline"),
+            self.captureOnCommitCallbacks(execute=True),
+        ):
             process_post_archive_request.apply(args=args)
         return response, PostArchiveRequest.objects.get(pk=response.data["id"])
 

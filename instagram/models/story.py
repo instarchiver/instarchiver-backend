@@ -3,6 +3,7 @@ import uuid
 
 from django.core.files.base import ContentFile
 from django.db import models
+from django.db import transaction
 from django.utils import timezone
 from pgvector.django import VectorField
 
@@ -13,6 +14,8 @@ from instagram.models.mixins import InstagramModerationMixin
 from instagram.models.mixins import ViewCountMixin
 from instagram.utils import download_file_from_url
 from instagram.utils import extract_video_frame
+from instagram.utils import parse_raw_post_created_at
+from instagram.utils import strip_nul_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +67,42 @@ class Story(InstagramModerationMixin, ViewCountMixin):
 
     def __str__(self):
         return f"{self.user.username} - {self.story_id}"
+
+    @classmethod
+    def archive_from_instagram_raw(cls, raw_data):
+        """Save a story and its owner from a raw extension payload.
+
+        The story id is the SHA-1 of the media URL path, the same as stories
+        from SaveAPI. A story stored under the Instagram pk, which is what
+        /instagram/inject-data/ uses, also counts as already archived.
+
+        Args:
+            raw_data (dict): Validated raw story payload from CreateStorySerializer.
+
+        Returns:
+            tuple: (Story, created) where created is True when a new story was saved.
+        """
+        from instagram.models.user import User  # noqa: PLC0415
+
+        item = raw_data["media"][0]
+        is_video = item["mediaType"] == "video"
+        media_url = item["videoUrl"] if is_video else item["imageUrl"]
+        story_id = User._get_story_id_from_media_url(media_url)  # noqa: SLF001
+
+        existing = cls.objects.filter(story_id__in=[story_id, raw_data["pk"]]).first()
+        if existing is not None:
+            return existing, False
+
+        defaults = {
+            "thumbnail_url": item["imageUrl"],
+            "media_url": media_url,
+            "story_created_at": parse_raw_post_created_at(raw_data) or timezone.now(),
+            "raw_api_data": strip_nul_bytes(raw_data),
+        }
+        with transaction.atomic():
+            owner, _ = User.get_or_create_from_raw(raw_data)
+            defaults["user"] = owner
+            return cls.objects.get_or_create(story_id=story_id, defaults=defaults)
 
     def _download(self, field_name, url):
         """Download url into the given file field if that field is empty.
