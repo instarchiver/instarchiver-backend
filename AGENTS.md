@@ -185,6 +185,7 @@ Settings are selected via `DJANGO_SETTINGS_MODULE` environment variable (default
 - `api_logs/` - API request logging for external calls
 - `payments/` - Stripe payment integration with its own models, views, serializers, tasks, and gateways; accessible at `/payments/`
 - `telegram_bot/` - Telegram bot data and webhook. `TelegramUser` stores a bot user's Telegram profile and links 1:1 to a Django user, which gets created automatically on first save. The bot calls live on it too (`send_message()`, `send_chat_action()`). `send_message()` requires the id of the user's message, so every bot message is a reply. `utils.py` has `upsert_telegram_user()` and `call_telegram_api()`, which is the only code that makes HTTP calls to Telegram and masks the bot token in logs
+- `archive_requests/` - Log of POST /instagram/posts/ requests. `PostArchiveRequest` keeps one row per request that passed validation, with the payload, client IP, status, error and the archived post. Requests that fail validation (400) are not logged. The admin is read-only and sits under "API Monitoring"
 
 **Configuration:**
 - `config/` - Django project configuration (URLs, ASGI, WSGI, Celery)
@@ -195,7 +196,7 @@ Main URL configuration in [config/urls.py](config/urls.py):
 - Root (`/`) redirects to API docs
 - `/admin/` - Django admin interface
 - `/authentication/` - Firebase auth endpoints
-- `/instagram/` - Instagram archiving endpoints
+- `/instagram/` - Instagram archiving endpoints. POST /instagram/posts/ validates the payload, checks the daily quota, saves a `PostArchiveRequest`, queues `process_post_archive_request` and replies 202 with the request id and status. The task saves the post later, so the response never includes it. The daily quota counts the user's pending and processing requests from the last 24 hours, plus the successful ones that saved a new post
 - `/telegram/webhook/` - Telegram webhook. It checks the `X-Telegram-Bot-Api-Secret-Token` header, creates or updates the sender's `TelegramUser`, then passes the message to a command method on `TelegramWebhookView` (`handle_start()` for /start, `handle_unknown()` for anything else). To add a command, write a new method and add it to the dispatch dict in `_handle_update()`. Replies go through `_reply()`, which queues the `reply_to_message` Celery task. The webhook only handles private chats and skips duplicate `update_id`s.
 - `/health/` - Health check endpoints
 - `/docs/` - Swagger/OpenAPI documentation (drf-spectacular)
@@ -265,6 +266,7 @@ API routers in [config/api_router.py](config/api_router.py) use DRF's DefaultRou
 - `generate_post_media_thumbnail()` / `periodic_generate_post_media_thumbnails()` - Fill `PostMedia.thumbnail` from the stored `media` file, so it works after the CDN URL expires. An image is its own thumbnail (both fields point at the same file); a video gets one JPEG frame. The file is tried as an image first, so a video saved as `.bin` is still handled. Each run queues the newest 500 rows of posts archived in the last 14 days, so a file that never yields a thumbnail is not read forever
 - Post tasks only trigger work: each regular task in `instagram/tasks/post.py` is one call to a classmethod on `Post` or `PostMedia` (for example `Post.process_thumbnail_by_id()`), which holds the lookup and the result dict. The `NEEDS_*` filters live in `instagram/models/post.py`
 - Each file in `instagram/tasks/` lists regular tasks first, then periodic (Celery Beat) tasks below a separator comment. Add new tasks to the matching section
+- `process_post_archive_request()` ([archive_requests/tasks.py](archive_requests/tasks.py)) - Archives the post of a queued POST /instagram/posts/ request through `PostArchiveRequest.process()`. It only claims a `pending` row, so a duplicate message does nothing. A SaveAPI rate limit with Retry-After requeues it, other retryable errors retry up to 3 times, and every other error marks the row `failed` with an `error_code`. Eager mode never requeues or retries. Production workers run with `--pool=threads`, which ignores time limits, so a worker restart mid-task leaves the row in `processing`
 
 ### AI Features
 

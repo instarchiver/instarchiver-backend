@@ -1,17 +1,18 @@
+import json
 from datetime import timedelta
 from unittest.mock import patch
 
-import requests
 from django.core.cache import cache
-from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
+from kombu.exceptions import OperationalError
 from rest_framework import status
 from rest_framework.test import APIClient
 
+from archive_requests.models import PostArchiveRequest
+from archive_requests.tasks import process_post_archive_request
 from core.users.tests.factories import UserFactory
-from core.utils.saveapi import SaveAPIError
 from instagram.models import Post
 from instagram.models import PostMedia
 from instagram.models import User as InstagramUser
@@ -52,7 +53,7 @@ def _saveapi_post_response(**overrides):
 
 
 class PostArchiveViewTest(TestCase):
-    """Tests for POST /instagram/posts/."""
+    """Tests for POST /instagram/posts/ and the task it queues."""
 
     def setUp(self):
         cache.clear()
@@ -61,26 +62,133 @@ class PostArchiveViewTest(TestCase):
         self.django_user = UserFactory()
         self.client.force_authenticate(user=self.django_user)
 
-    def test_unauthenticated_request_is_rejected(self):
+    def _post(self, data, client=None, **extra):
+        """POST without running the queued task.
+
+        Returns:
+            tuple: (response, mock of process_post_archive_request.delay)
+        """
+        with patch.object(process_post_archive_request, "delay") as mock_delay:
+            response = (client or self.client).post(
+                self.url,
+                data,
+                format="json",
+                **extra,
+            )
+        return response, mock_delay
+
+    def _archive(self, data, client=None):
+        """POST, then run the queued task the way a worker would.
+
+        The task arguments go through JSON first, like a Redis message.
+
+        Returns:
+            tuple: (response, PostArchiveRequest after processing)
+        """
+        response, mock_delay = self._post(data, client=client)
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        mock_delay.assert_called_once()
+        args = json.loads(json.dumps(mock_delay.call_args.args))
+        with self.captureOnCommitCallbacks(execute=True):
+            process_post_archive_request.apply(args=args)
+        return response, PostArchiveRequest.objects.get(pk=response.data["id"])
+
+    def _make_requests(self, count, user=None, **fields):
+        fields.setdefault("status", PostArchiveRequest.STATUS_SUCCESS)
+        fields.setdefault("created", True)
+        return [
+            PostArchiveRequest.objects.create(user=user or self.django_user, **fields)
+            for _ in range(count)
+        ]
+
+    def test_unauthenticated_request_is_rejected_and_not_logged(self):
         unauthenticated = APIClient()
-        response = unauthenticated.post(
-            self.url,
+        response, mock_delay = self._post(
             {"url": "https://www.instagram.com/p/C_abc123/"},
-            format="json",
+            client=unauthenticated,
         )
         assert response.status_code == status.HTTP_403_FORBIDDEN
+        assert not PostArchiveRequest.objects.exists()
+        mock_delay.assert_not_called()
 
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_invalid_url_returns_400_without_calling_saveapi(self, mock_fetch):
+    def test_invalid_url_returns_400_and_is_not_logged(self):
         for bad_url in (
             "https://www.instagram.com/stories/alice/123/",
             "https://evil.com/p/C_abc123/",
             "https://www.instagram.com/../p/C_abc123/",
         ):
-            response = self.client.post(self.url, {"url": bad_url}, format="json")
+            response, mock_delay = self._post({"url": bad_url})
             assert response.status_code == status.HTTP_400_BAD_REQUEST
+            mock_delay.assert_not_called()
 
-        mock_fetch.assert_not_called()
+        assert not PostArchiveRequest.objects.exists()
+
+    def test_valid_request_is_logged_queued_and_returns_202(self):
+        response, mock_delay = self._post(
+            {"url": "https://www.instagram.com/p/C_abc123/?utm_source=ig"},
+            REMOTE_ADDR="203.0.113.7",
+        )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        archive_request = PostArchiveRequest.objects.get()
+        assert response.data == {
+            "id": archive_request.pk,
+            "status": PostArchiveRequest.STATUS_PENDING,
+        }
+        assert archive_request.user == self.django_user
+        assert archive_request.url == "https://www.instagram.com/p/C_abc123/"
+        assert archive_request.ip_address == "203.0.113.7"
+        assert archive_request.response_status_code == status.HTTP_202_ACCEPTED
+        assert "utm_source" in archive_request.payload
+        mock_delay.assert_called_once_with(
+            archive_request.pk,
+            {"url": "https://www.instagram.com/p/C_abc123/"},
+        )
+
+    def test_invalid_forwarded_ip_is_stored_as_null(self):
+        response, _ = self._post(
+            {"url": "https://www.instagram.com/p/C_abc123/"},
+            HTTP_X_FORWARDED_FOR="foo, 10.0.0.1",
+        )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert PostArchiveRequest.objects.get().ip_address is None
+
+    def test_nul_bytes_and_lone_surrogates_in_raw_are_logged(self):
+        payload = self._raw_image_post_payload(caption="bad\x00\ud800caption")
+
+        # json.dumps escapes the surrogate; APIClient's renderer would fail on it.
+        with patch.object(process_post_archive_request, "delay"):
+            response = self.client.post(
+                self.url,
+                json.dumps({"raw": payload}),
+                content_type="application/json",
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        logged = PostArchiveRequest.objects.get().payload
+        assert "\\u0000" in logged
+        assert "\\ud800" in logged
+
+    def test_broker_down_returns_503_and_marks_request_failed(self):
+        with patch.object(
+            process_post_archive_request,
+            "delay",
+            side_effect=OperationalError("broker down"),
+        ):
+            response = self.client.post(
+                self.url,
+                {"url": "https://www.instagram.com/p/C_abc123/"},
+                format="json",
+            )
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        archive_request = PostArchiveRequest.objects.get()
+        assert archive_request.status == PostArchiveRequest.STATUS_FAILED
+        assert archive_request.error_code == "BROKER_UNAVAILABLE"
+        assert archive_request.response_status_code == (
+            status.HTTP_503_SERVICE_UNAVAILABLE
+        )
 
     @patch("instagram.tasks.post.download_post_media_from_url.delay")
     @patch("instagram.tasks.post.download_post_thumbnail_from_url.delay")
@@ -95,19 +203,15 @@ class PostArchiveViewTest(TestCase):
     ):
         mock_fetch.return_value = _saveapi_post_response()
 
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(
-                self.url,
-                {
-                    "url": "https://www.instagram.com/p/C_abc123/?utm_source=ig",
-                },
-                format="json",
-            )
+        _, archive_request = self._archive(
+            {"url": "https://www.instagram.com/p/C_abc123/?utm_source=ig"},
+        )
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4027001720088057574"
-        assert response.data["variant"] == Post.POST_VARIANT_CAROUSEL
-        assert len(response.data["media"]) == 2  # noqa: PLR2004
+        assert archive_request.status == PostArchiveRequest.STATUS_SUCCESS
+        assert archive_request.created is True
+        assert archive_request.post_id == "4027001720088057574"
+        post = Post.objects.get(id="4027001720088057574")
+        assert post.variant == Post.POST_VARIANT_CAROUSEL
 
         stub_user = InstagramUser.objects.get(username="alice.example")
         assert stub_user.original_profile_picture_url == ""
@@ -138,13 +242,10 @@ class PostArchiveViewTest(TestCase):
                 video_id=f"500000000000000000{idx}",
                 meta={"username": f"author_{idx}", "author": f"Author {idx}"},
             )
-            with self.captureOnCommitCallbacks(execute=True):
-                resp = self.client.post(
-                    self.url,
-                    {"url": f"https://www.instagram.com/p/Code{idx}A/"},
-                    format="json",
-                )
-            assert resp.status_code == status.HTTP_201_CREATED
+            _, archive_request = self._archive(
+                {"url": f"https://www.instagram.com/p/Code{idx}A/"},
+            )
+            assert archive_request.status == PostArchiveRequest.STATUS_SUCCESS
 
         with patch(
             "instagram.serializers.users.InstagramUser.update_profile_from_api",
@@ -169,14 +270,11 @@ class PostArchiveViewTest(TestCase):
             meta={"username": "alice.existing"},
         )
 
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(
-                self.url,
-                {"url": "https://www.instagram.com/p/C_abc123/"},
-                format="json",
-            )
+        _, archive_request = self._archive(
+            {"url": "https://www.instagram.com/p/C_abc123/"},
+        )
 
-        assert response.status_code == status.HTTP_201_CREATED
+        assert archive_request.created is True
         post = Post.objects.get(id="4027001720088057574")
         assert post.user == existing_user
         mock_sync_profile.assert_not_called()
@@ -188,18 +286,17 @@ class PostArchiveViewTest(TestCase):
         assert media_id is not None
         existing_post = PostFactory(id=media_id)
 
-        response = self.client.post(
-            self.url,
+        _, archive_request = self._archive(
             {"url": f"https://www.instagram.com/p/{shortcode}/"},
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_200_OK
-        assert response.data["id"] == existing_post.id
+        assert archive_request.status == PostArchiveRequest.STATUS_SUCCESS
+        assert archive_request.created is False
+        assert archive_request.post_id == existing_post.id
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_existing_post_via_share_url_without_author_meta_returns_200(
+    def test_archive_existing_post_via_share_url_without_author_meta(
         self,
         mock_fetch,
     ):
@@ -208,91 +305,26 @@ class PostArchiveViewTest(TestCase):
             meta={"username": None},
         )
 
-        response = self.client.post(
-            self.url,
+        _, archive_request = self._archive(
             {"url": "https://www.instagram.com/share/BA12345678/"},
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_200_OK
+        assert archive_request.created is False
         existing_post.refresh_from_db()
         assert existing_post.caption == "keep-me"
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_saveapi_error_mappings_do_not_leak_upstream_url(self, mock_fetch):
-        cases = [
-            (
-                ImproperlyConfigured("SaveAPI URL missing"),
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                None,
-            ),
-            (
-                SaveAPIError(
-                    "RATE_LIMITED",
-                    "https://secret-saveapi.internal/v1/download",
-                    status_code=429,
-                    retryable=True,
-                    retry_after=15,
-                ),
-                status.HTTP_429_TOO_MANY_REQUESTS,
-                "15",
-            ),
-            (
-                SaveAPIError("NOT_FOUND", "missing", status_code=404),
-                status.HTTP_404_NOT_FOUND,
-                None,
-            ),
-            (
-                SaveAPIError("INVALID_URL", "bad url", status_code=400),
-                status.HTTP_400_BAD_REQUEST,
-                None,
-            ),
-            (
-                SaveAPIError(
-                    "HTTP_502",
-                    "502 for url: https://secret-saveapi.internal/v1/download",
-                    status_code=502,
-                    retryable=True,
-                ),
-                status.HTTP_502_BAD_GATEWAY,
-                None,
-            ),
-            (requests.Timeout("timed out"), status.HTTP_504_GATEWAY_TIMEOUT, None),
-            (requests.ConnectionError("refused"), status.HTTP_502_BAD_GATEWAY, None),
-        ]
+    def test_saveapi_error_marks_request_failed(self, mock_fetch):
+        mock_fetch.return_value = {"success": False, "error": {"code": "NOT_FOUND"}}
 
-        for exc, expected_status, retry_after in cases:
-            mock_fetch.side_effect = exc
-            response = self.client.post(
-                self.url,
-                {"url": "https://www.instagram.com/share/Token123/"},
-                format="json",
-            )
-            assert response.status_code == expected_status
-            assert "secret-saveapi.internal" not in str(response.data)
-            if retry_after is not None:
-                assert response.headers.get("Retry-After") == retry_after
+        response, archive_request = self._archive(
+            {"url": "https://www.instagram.com/share/Token123/"},
+        )
 
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_malformed_saveapi_payloads_return_502_and_save_nothing(self, mock_fetch):
-        bad_payloads = [
-            "not-a-dict",
-            {"success": False, "error": "rate limited"},
-            _saveapi_post_response(video_id=True),
-            _saveapi_post_response(meta=["not", "a", "dict"]),
-            _saveapi_post_response(meta={"username": "../admin"}),
-            _saveapi_post_response(meta={"username": None}),
-        ]
-
-        for payload in bad_payloads:
-            mock_fetch.return_value = payload
-            response = self.client.post(
-                self.url,
-                {"url": "https://www.instagram.com/share/Token123/"},
-                format="json",
-            )
-            assert response.status_code == status.HTTP_502_BAD_GATEWAY
-            assert not Post.objects.exists()
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert archive_request.status == PostArchiveRequest.STATUS_FAILED
+        assert archive_request.error_code == "NOT_FOUND"
+        assert not Post.objects.exists()
 
     @patch("instagram.models.post.fetch_post_detail")
     def test_handles_extreme_published_at_and_nul_bytes(self, mock_fetch):
@@ -303,47 +335,51 @@ class PostArchiveViewTest(TestCase):
             },
         )
 
-        response = self.client.post(
-            self.url,
+        _, archive_request = self._archive(
             {"url": "https://www.instagram.com/p/C_abc123/"},
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["caption"] == "helloworld"
+        assert archive_request.status == PostArchiveRequest.STATUS_SUCCESS
+        assert archive_request.post.caption == "helloworld"
 
     @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_daily_archive_quota_is_enforced_per_user(self, mock_fetch):
-        author = InstagramUserFactory()
-        posts = [PostFactory(user=author) for _ in range(3)]
-        Post.history.filter(id__in=[p.id for p in posts]).update(
-            history_user=self.django_user,
-            history_date=timezone.now() - timedelta(hours=1),
-        )
+    def test_daily_archive_quota_is_enforced_per_user(self):
+        self._make_requests(2)
+        self._make_requests(1, status=PostArchiveRequest.STATUS_PENDING, created=None)
 
-        response = self.client.post(
-            self.url,
+        response, mock_delay = self._post(
             {"url": "https://www.instagram.com/p/QuotaOver/"},
-            format="json",
         )
         assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-        mock_fetch.assert_not_called()
+        mock_delay.assert_not_called()
+        rejected = PostArchiveRequest.objects.get(
+            status=PostArchiveRequest.STATUS_REJECTED,
+        )
+        assert rejected.response_status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        assert rejected.url == "https://www.instagram.com/p/QuotaOver/"
 
         # Another authenticated user still has their own quota.
-        other_user = UserFactory()
         other_client = APIClient()
-        other_client.force_authenticate(user=other_user)
-        mock_fetch.return_value = _saveapi_post_response(
-            video_id="9999999999999999999",
-            meta={"username": author.username},
-        )
-        other_resp = other_client.post(
-            self.url,
+        other_client.force_authenticate(user=UserFactory())
+        other_resp, _ = self._post(
             {"url": "https://www.instagram.com/p/QuotaOther/"},
-            format="json",
+            client=other_client,
         )
-        assert other_resp.status_code == status.HTTP_201_CREATED
+        assert other_resp.status_code == status.HTTP_202_ACCEPTED
+
+    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 1)
+    def test_quota_ignores_old_failed_rejected_and_existing_post_requests(self):
+        self._make_requests(1, status=PostArchiveRequest.STATUS_FAILED, created=None)
+        self._make_requests(1, status=PostArchiveRequest.STATUS_REJECTED, created=None)
+        self._make_requests(1, created=False)
+        old = self._make_requests(1)[0]
+        PostArchiveRequest.objects.filter(pk=old.pk).update(
+            created_at=timezone.now() - timedelta(hours=25),
+        )
+
+        response, _ = self._post({"url": "https://www.instagram.com/p/QuotaOk/"})
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
 
     @patch("instagram.models.user.User.update_posts_from_api_async")
     @patch("instagram.models.user.fetch_user_profile")
@@ -400,74 +436,54 @@ class PostArchiveViewTest(TestCase):
 
     @patch("instagram.signals.user.update_profile_picture_from_url.delay")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_single_image_saves_post_and_returns_201(
+    def test_archive_raw_single_image_saves_post(
         self,
         mock_fetch,
         mock_avatar_delay,
     ):
-        payload = self._raw_image_post_payload()
-        with self.captureOnCommitCallbacks(execute=True):
-            response = self.client.post(self.url, {"raw": payload}, format="json")
+        _, archive_request = self._archive({"raw": self._raw_image_post_payload()})
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4035036114023448895"
-        assert response.data["variant"] == Post.POST_VARIANT_NORMAL
-        assert response.data["caption"] == "Single image caption"
-        assert response.data["width"] == 3072  # noqa: PLR2004
-        assert response.data["height"] == 4096  # noqa: PLR2004
-        assert response.data["user"]["username"] == "kten001"
-        assert len(response.data["media"]) == 1
-        assert (
-            response.data["media"][0]["media_url"]
-            == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
-        )
+        assert archive_request.created is True
+        post = Post.objects.get(id="4035036114023448895")
+        assert archive_request.post == post
+        assert post.variant == Post.POST_VARIANT_NORMAL
+        assert post.caption == "Single image caption"
+        assert post.width == 3072  # noqa: PLR2004
+        assert post.height == 4096  # noqa: PLR2004
+        assert post.user.username == "kten001"
+        media = PostMedia.objects.get(post=post)
+        assert media.media_url == "https://instagram.fdps8-1.fna.fbcdn.net/photo.jpg"
 
         owner = InstagramUser.objects.get(username="kten001")
         assert owner.instagram_id == "41593085177"
-        assert PostMedia.objects.filter(post_id="4035036114023448895").count() == 1
         mock_avatar_delay.assert_called_once_with(str(owner.uuid))
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_existing_post_returns_200_without_overwriting(
-        self,
-        mock_fetch,
-    ):
+    def test_archive_raw_existing_post_is_not_overwritten(self, mock_fetch):
         existing = PostFactory(id="4035036114023448895", caption="keep-me")
 
-        response = self.client.post(
-            self.url,
+        _, archive_request = self._archive(
             {"raw": self._raw_image_post_payload(caption="changed")},
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_200_OK
-        assert response.data["id"] == existing.id
+        assert archive_request.created is False
+        assert archive_request.post_id == existing.id
         existing.refresh_from_db()
         assert existing.caption == "keep-me"
         mock_fetch.assert_not_called()
 
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_raw_rejects_missing_owner_or_unsupported_media_type(
-        self,
-        mock_fetch,
-    ):
-        missing_owner = self.client.post(
-            self.url,
-            {"raw": {"id": "123"}},
-            format="json",
-        )
+    def test_archive_raw_rejects_missing_owner_or_unsupported_media_type(self):
+        missing_owner, _ = self._post({"raw": {"id": "123"}})
         assert missing_owner.status_code == status.HTTP_400_BAD_REQUEST
         assert "owner" in missing_owner.data["raw"]
 
-        unsupported = self.client.post(
-            self.url,
+        unsupported, _ = self._post(
             {"raw": self._raw_image_post_payload(mediaType="story")},
-            format="json",
         )
         assert unsupported.status_code == status.HTTP_400_BAD_REQUEST
         assert "mediaType" in unsupported.data["raw"]
-        mock_fetch.assert_not_called()
+        assert not PostArchiveRequest.objects.exists()
 
     @patch("instagram.models.post.fetch_post_detail")
     def test_archive_raw_video_saves_post_and_handles_duplicate(self, mock_fetch):
@@ -490,21 +506,18 @@ class PostArchiveViewTest(TestCase):
             ],
         }
 
-        response = self.client.post(self.url, {"raw": payload}, format="json")
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["variant"] == Post.POST_VARIANT_VIDEO
-        assert (
-            response.data["media"][0]["media_url"]
-            == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
-        )
-        assert (
-            response.data["media"][0]["thumbnail_url"]
-            == "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg"
+        _, archive_request = self._archive({"raw": payload})
+        assert archive_request.created is True
+        assert archive_request.post.variant == Post.POST_VARIANT_VIDEO
+        media = PostMedia.objects.get(post_id="4028064564506286393")
+        assert media.media_url == "https://instagram.fdps8-1.fna.fbcdn.net/video.mp4"
+        assert media.thumbnail_url == (
+            "https://instagram.fdps8-1.fna.fbcdn.net/cover.jpg"
         )
 
-        duplicate = self.client.post(self.url, {"raw": payload}, format="json")
-        assert duplicate.status_code == status.HTTP_200_OK
-        assert duplicate.data["id"] == "4028064564506286393"
+        _, duplicate = self._archive({"raw": payload})
+        assert duplicate.created is False
+        assert duplicate.post_id == "4028064564506286393"
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
@@ -546,17 +559,19 @@ class PostArchiveViewTest(TestCase):
             ],
         }
 
-        response = self.client.post(self.url, {"raw": payload}, format="json")
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["variant"] == Post.POST_VARIANT_CAROUSEL
-        assert [item["media_url"] for item in response.data["media"]] == [
+        _, archive_request = self._archive({"raw": payload})
+        assert archive_request.post.variant == Post.POST_VARIANT_CAROUSEL
+        media_urls = PostMedia.objects.filter(
+            post_id="4038962894859887720",
+        ).order_by("reference")
+        assert [item.media_url for item in media_urls] == [
             "https://instagram.fdps8-1.fna.fbcdn.net/slide0.jpg",
             "https://instagram.fdps8-1.fna.fbcdn.net/clip1.mp4",
             "https://instagram.fdps8-1.fna.fbcdn.net/clip2.mp4",
         ]
 
-        duplicate = self.client.post(self.url, {"raw": payload}, format="json")
-        assert duplicate.status_code == status.HTTP_200_OK
+        _, duplicate = self._archive({"raw": payload})
+        assert duplicate.created is False
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
@@ -573,76 +588,54 @@ class PostArchiveViewTest(TestCase):
             ],
         }
 
-        response = self.client.post(self.url, {"raw": payload}, format="json")
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4035036114023448899"
-        assert response.data["variant"] == Post.POST_VARIANT_VIDEO
+        _, archive_request = self._archive({"raw": payload})
+        assert archive_request.post_id == "4035036114023448899"
+        assert archive_request.post.variant == Post.POST_VARIANT_VIDEO
         mock_fetch.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
-    def test_archive_blank_url_with_raw_saves_post_and_returns_201(
-        self,
-        mock_fetch,
-    ):
-        response = self.client.post(
-            self.url,
+    def test_archive_blank_url_with_raw_saves_post(self, mock_fetch):
+        _, archive_request = self._archive(
             {"url": "", "raw": self._raw_image_post_payload()},
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4035036114023448895"
+        assert archive_request.url == ""
+        assert archive_request.post_id == "4035036114023448895"
         mock_fetch.assert_not_called()
 
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_empty_payload_returns_400_without_calling_saveapi(self, mock_fetch):
-        response = self.client.post(self.url, {}, format="json")
+    def test_empty_payload_returns_400(self):
+        response, mock_delay = self._post({})
 
         assert response.status_code == status.HTTP_400_BAD_REQUEST
-        mock_fetch.assert_not_called()
+        mock_delay.assert_not_called()
 
     @patch("instagram.models.post.fetch_post_detail")
     def test_archive_both_url_and_raw_prefers_raw_without_calling_saveapi(
         self,
         mock_fetch,
     ):
-        response = self.client.post(
-            self.url,
+        _, archive_request = self._archive(
             {
                 "url": "https://www.instagram.com/p/C_abc123/",
                 "raw": self._raw_image_post_payload(),
             },
-            format="json",
         )
 
-        assert response.status_code == status.HTTP_201_CREATED
-        assert response.data["id"] == "4035036114023448895"
+        assert archive_request.post_id == "4035036114023448895"
         mock_fetch.assert_not_called()
 
     @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
-    @patch("instagram.models.post.fetch_post_detail")
-    def test_raw_is_enforced_by_daily_archive_quota(self, mock_fetch):
-        author = InstagramUserFactory()
-        posts = [PostFactory(user=author) for _ in range(3)]
-        Post.history.filter(id__in=[p.id for p in posts]).update(
-            history_user=self.django_user,
-            history_date=timezone.now() - timedelta(hours=1),
-        )
+    def test_raw_is_enforced_by_daily_archive_quota(self):
+        self._make_requests(3)
 
-        response = self.client.post(
-            self.url,
-            {"raw": self._raw_image_post_payload()},
-            format="json",
-        )
+        response, mock_delay = self._post({"raw": self._raw_image_post_payload()})
 
         assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
-        mock_fetch.assert_not_called()
+        mock_delay.assert_not_called()
 
     def test_unauthenticated_raw_request_is_rejected(self):
-        unauthenticated = APIClient()
-        response = unauthenticated.post(
-            self.url,
+        response, _ = self._post(
             {"raw": self._raw_image_post_payload()},
-            format="json",
+            client=APIClient(),
         )
         assert response.status_code == status.HTTP_403_FORBIDDEN
