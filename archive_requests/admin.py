@@ -2,6 +2,7 @@ from django.contrib import admin
 from unfold.admin import ModelAdmin
 
 from archive_requests.models import PostArchiveRequest
+from archive_requests.models import StoryArchiveRequest
 
 
 @admin.register(PostArchiveRequest)
@@ -62,3 +63,29 @@ class PostArchiveRequestAdmin(ModelAdmin):
 
     def has_delete_permission(self, request, obj=None):
         return False
+
+
+@admin.register(StoryArchiveRequest)
+class StoryArchiveRequestAdmin(PostArchiveRequestAdmin):
+    list_display = [
+        "id",
+        "user",
+        "status",
+        "response_status_code",
+        "url",
+        "story",
+        "created_at",
+    ]
+    list_select_related = ["user", "story"]
+    fieldsets = [
+        (
+            name,
+            {
+                **options,
+                "fields": [
+                    "story" if field == "post" else field for field in options["fields"]
+                ],
+            },
+        )
+        for name, options in PostArchiveRequestAdmin.fieldsets
+    ]

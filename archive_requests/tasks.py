@@ -1,11 +1,15 @@
 import logging
+from functools import partial
 
 from celery import shared_task
 from celery.exceptions import Retry
+from django.db import transaction
 from django.utils import timezone
 
 from archive_requests.models import PostArchiveRequest
+from archive_requests.models import StoryArchiveRequest
 from core.utils.saveapi import is_retryable_error
+from instagram.tasks.post import queue_post_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -24,23 +28,21 @@ def process_post_archive_request(self, request_id, data):
     Returns:
         dict: operation result with success status and details
     """
-    claimed = PostArchiveRequest.objects.filter(
-        pk=request_id,
-        status=PostArchiveRequest.STATUS_PENDING,
-    ).update(
-        status=PostArchiveRequest.STATUS_PROCESSING,
-        # update() skips auto_now.
-        updated_at=timezone.now(),
-    )
-    if not claimed:
-        logger.info("Post archive request %s is not pending, skipping", request_id)
+    archive_request = _claim(PostArchiveRequest, request_id)
+    if archive_request is None:
         return {"success": False, "skipped": True, "request_id": request_id}
 
-    archive_request = PostArchiveRequest.objects.get(pk=request_id)
     try:
         archive_request.process(data)
     except Exception as exc:  # noqa: BLE001
         return _handle_failure(self, archive_request, data, exc)
+
+    if archive_request.created:
+        # robust: a broker error is logged and the periodic tasks catch up later.
+        transaction.on_commit(
+            partial(queue_post_pipeline, archive_request.post_id),
+            robust=True,
+        )
 
     return {
         "success": True,
@@ -48,6 +50,73 @@ def process_post_archive_request(self, request_id, data):
         "post_id": archive_request.post_id,
         "created": archive_request.created,
     }
+
+
+@shared_task
+def process_story_archive_request(request_id, data):
+    """Archive the story of a queued POST /instagram/stories/ request.
+
+    Only a pending row is claimed, so a duplicate message or a finished row is
+    skipped. Nothing here calls an outside API, so errors aren't retried; the
+    row is marked failed and the client can send the story again.
+
+    Args:
+        request_id (int): primary key of the StoryArchiveRequest
+        data (dict): CreateStorySerializer validated_data
+
+    Returns:
+        dict: operation result with success status and details
+    """
+    archive_request = _claim(StoryArchiveRequest, request_id)
+    if archive_request is None:
+        return {"success": False, "skipped": True, "request_id": request_id}
+
+    try:
+        archive_request.process(data)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Story archive request %s failed: %s",
+            request_id,
+            exc,
+            exc_info=exc,
+        )
+        archive_request.mark_failed(exc)
+        return {
+            "success": False,
+            "request_id": request_id,
+            "error_code": archive_request.error_code,
+        }
+
+    return {
+        "success": True,
+        "request_id": request_id,
+        "story_id": archive_request.story_id,
+        "created": archive_request.created,
+    }
+
+
+def _claim(model, request_id):
+    """Move a pending archive request to processing and return it.
+
+    Args:
+        model (type[ArchiveRequest]): PostArchiveRequest or StoryArchiveRequest
+        request_id (int): primary key of the row
+
+    Returns:
+        ArchiveRequest or None: the claimed row, or None if it wasn't pending
+    """
+    claimed = model.objects.filter(
+        pk=request_id,
+        status=model.STATUS_PENDING,
+    ).update(
+        status=model.STATUS_PROCESSING,
+        # update() skips auto_now.
+        updated_at=timezone.now(),
+    )
+    if not claimed:
+        logger.info("%s %s is not pending, skipping", model.__name__, request_id)
+        return None
+    return model.objects.get(pk=request_id)
 
 
 def _handle_failure(task, archive_request, data, exc):

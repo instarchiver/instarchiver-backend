@@ -56,22 +56,32 @@ class ProcessPostArchiveRequestTest(TestCase):
         self.archive_request.refresh_from_db()
         return result
 
+    @patch("archive_requests.tasks.queue_post_pipeline")
     @patch("instagram.signals.user.update_profile_picture_from_url.delay")
-    def test_raw_success_saves_post_and_marks_success(self, mock_avatar_delay):
+    def test_raw_success_saves_post_and_marks_success(
+        self,
+        mock_avatar_delay,
+        mock_pipeline,
+    ):
         with self.captureOnCommitCallbacks(execute=True):
             result = self._run_eager(_validated({"raw": RAW}))
 
         assert result["success"] is True
         mock_avatar_delay.assert_called_once()
+        mock_pipeline.assert_called_once_with("4035036114023448895")
         assert self.archive_request.status == PostArchiveRequest.STATUS_SUCCESS
         assert self.archive_request.post_id == "4035036114023448895"
         assert self.archive_request.created is True
 
+    @patch("archive_requests.tasks.queue_post_pipeline")
     @patch("instagram.models.post.fetch_post_detail")
-    def test_existing_post_marks_success_not_created(self, mock_fetch):
+    def test_existing_post_marks_success_not_created(self, mock_fetch, mock_pipeline):
         PostFactory(id="4035036114023448895")
 
-        self._run_eager(_validated({"raw": RAW}))
+        with self.captureOnCommitCallbacks(execute=True):
+            self._run_eager(_validated({"raw": RAW}))
+
+        mock_pipeline.assert_not_called()
 
         assert self.archive_request.status == PostArchiveRequest.STATUS_SUCCESS
         assert self.archive_request.created is False

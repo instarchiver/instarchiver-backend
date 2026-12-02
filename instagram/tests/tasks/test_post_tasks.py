@@ -19,6 +19,7 @@ from instagram.tasks import periodic_generate_post_embeddings
 from instagram.tasks import periodic_generate_post_media_thumbnails
 from instagram.tasks import periodic_process_post_thumbnails
 from instagram.tasks import process_post_thumbnail
+from instagram.tasks.post import queue_post_pipeline
 from instagram.tests.factories import PostFactory
 from instagram.tests.factories import PostMediaFactory
 
@@ -317,3 +318,27 @@ class TestPeriodicGeneratePostMediaThumbnails(TestCase):
 
         queued = {call.args[0] for call in mock_delay.call_args_list}
         assert queued == {rows[2].pk, rows[1].pk}
+
+
+class TestQueuePostPipeline(TestCase):
+    @patch("instagram.tasks.post.chain")
+    def test_queues_post_chain_and_one_chain_per_media(self, mock_chain):
+        post = PostFactory()
+        media = PostMediaFactory(post=post)
+        PostMediaFactory()  # media of another post is not queued
+
+        queue_post_pipeline(post.id)
+
+        signatures = [call.args for call in mock_chain.call_args_list]
+        assert [[sig.task for sig in sigs] for sigs in signatures] == [
+            [
+                download_post_thumbnail_from_url.name,
+                process_post_thumbnail.name,
+                generate_post_embedding.name,
+            ],
+            [download_post_media_from_url.name, generate_post_media_thumbnail.name],
+        ]
+        assert all(sig.immutable for sigs in signatures for sig in sigs)
+        assert signatures[0][0].args == (post.id,)
+        assert signatures[1][0].args == (media.pk,)
+        assert mock_chain.return_value.apply_async.call_count == len(signatures)
