@@ -1,15 +1,12 @@
 import logging
 from datetime import timedelta
 
-import requests
 from django.core.cache import cache
-from django.core.exceptions import ImproperlyConfigured
-from django.db import DatabaseError
-from django.db.models import Q
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
+from kombu.exceptions import OperationalError
 from pgvector.django import L2Distance
 from rest_framework import filters
 from rest_framework import status
@@ -19,8 +16,9 @@ from rest_framework.generics import RetrieveAPIView
 from rest_framework.permissions import IsAuthenticatedOrReadOnly
 from rest_framework.response import Response
 
+from archive_requests.models import PostArchiveRequest
+from archive_requests.tasks import process_post_archive_request
 from core.utils.openai import generate_text_embedding
-from core.utils.saveapi import SaveAPIError
 from core.utils.view_tracking import get_client_ip
 from core.utils.view_tracking import should_count_view
 from instagram.models import Post
@@ -69,18 +67,24 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         return super().post(request, *args, **kwargs)
 
     def create(self, request, *args, **kwargs):
+        """Validate the payload and queue it for archiving.
+
+        The post is saved by the process_post_archive_request Celery task, so
+        the response only carries the id and status of the logged request.
+        """
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
 
-        time_threshold = timezone.now() - timedelta(hours=24)
-        archived_post_ids = Post.history.filter(
-            Q(history_user=request.user)
-            & Q(history_date__gte=time_threshold)
-            & Q(history_type="+"),
-        ).values_list("id", flat=True)
-        recent_archives = Post.objects.filter(id__in=archived_post_ids).count()
-
+        since = timezone.now() - timedelta(hours=24)
+        recent_archives = PostArchiveRequest.count_recent_archives(request.user, since)
         if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
+            PostArchiveRequest.log(
+                request,
+                data,
+                status=PostArchiveRequest.STATUS_REJECTED,
+                response_status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            )
             limit = self.MAX_POST_ARCHIVES_PER_DAY
             return Response(
                 {
@@ -92,87 +96,30 @@ class PostListView(CachedListMixin, ListCreateAPIView):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
 
-        raw = serializer.validated_data.get("raw")
-        url = serializer.validated_data.get("url")
-
-        if raw is not None:
-            post, created = Post.archive_from_instagram_raw(raw)
-            loaded_post = Post.detail_queryset().get(pk=post.pk)
-            data = PostDetailSerializer(loaded_post, context={"request": request}).data
-            return Response(
-                data,
-                status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
-            )
-
-        return self._archive_from_url_response(request, url)
-
-    def _archive_from_url_response(self, request, url: str) -> Response:
+        archive_request = PostArchiveRequest.log(
+            request,
+            data,
+            status=PostArchiveRequest.STATUS_PENDING,
+            response_status_code=status.HTTP_202_ACCEPTED,
+        )
         try:
-            post, created = Post.archive_from_url(url)
-        except ImproperlyConfigured:
-            logger.exception("SaveAPI configuration missing during post archive")
+            process_post_archive_request.delay(archive_request.pk, data)
+        except OperationalError as exc:
+            logger.exception(
+                "Could not queue post archive request %s",
+                archive_request.pk,
+            )
+            archive_request.response_status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            archive_request.save(update_fields=["response_status_code", "updated_at"])
+            archive_request.mark_failed(exc, error_code="BROKER_UNAVAILABLE")
             return Response(
-                {"detail": "Post archiving service is not configured."},
+                {"detail": "Post archiving service is temporarily unavailable."},
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
-        except SaveAPIError as exc:
-            return self._error_response_for_saveapi(exc)
-        except requests.Timeout:
-            logger.warning("SaveAPI timed out while archiving post")
-            return Response(
-                {"detail": "Upstream service timed out. Please try again."},
-                status=status.HTTP_504_GATEWAY_TIMEOUT,
-            )
-        except requests.RequestException:
-            logger.exception("Network error calling SaveAPI during post archive")
-            return Response(
-                {"detail": "Failed to reach upstream service."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-        except (AttributeError, TypeError, ValueError, DatabaseError):
-            logger.exception("Invalid response or database error during post archive")
-            return Response(
-                {"detail": "Received an invalid post response from upstream service."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
 
-        loaded_post = Post.detail_queryset().get(pk=post.pk)
-        data = PostDetailSerializer(loaded_post, context={"request": request}).data
         return Response(
-            data,
-            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
-        )
-
-    @staticmethod
-    def _error_response_for_saveapi(exc: SaveAPIError) -> Response:
-        if exc.is_rate_limited:
-            headers = (
-                {"Retry-After": str(exc.retry_after)}
-                if exc.retry_after is not None
-                else None
-            )
-            return Response(
-                {"detail": "Upstream service is rate limited. Please try again later."},
-                status=status.HTTP_429_TOO_MANY_REQUESTS,
-                headers=headers,
-            )
-        if exc.status_code == status.HTTP_404_NOT_FOUND or exc.code == "NOT_FOUND":
-            return Response(
-                {"detail": "Instagram post not found or is private."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-        if exc.status_code in (
-            status.HTTP_400_BAD_REQUEST,
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-        ) or exc.code in ("INVALID_URL", "UNSUPPORTED_URL"):
-            return Response(
-                {"detail": "Invalid or unsupported Instagram post URL."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        logger.warning("SaveAPI returned error %s during post archive", exc.code)
-        return Response(
-            {"detail": "Failed to fetch post from upstream service."},
-            status=status.HTTP_502_BAD_GATEWAY,
+            {"id": archive_request.pk, "status": archive_request.status},
+            status=status.HTTP_202_ACCEPTED,
         )
 
 

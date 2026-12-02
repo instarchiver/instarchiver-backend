@@ -206,6 +206,11 @@ UNFOLD = {
                         "icon": "history",
                         "link": "/admin/api_logs/apirequestlog/",
                     },
+                    {
+                        "title": "Post Archive Requests",
+                        "icon": "archive",
+                        "link": "/admin/archive_requests/postarchiverequest/",
+                    },
                 ],
             },
             {
