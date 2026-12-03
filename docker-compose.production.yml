@@ -14,7 +14,6 @@ services:
 
     image: instarchiver_production_django
     restart: unless-stopped
-    mem_limit: 700m
     volumes:
       - instarchiver_production_django_media:/app/core/media
     depends_on:
@@ -31,8 +30,6 @@ services:
       dockerfile: ./compose/production/postgres/Dockerfile
     image: instarchiver_production_postgres
     restart: unless-stopped
-    mem_limit: 448m
-    shm_size: 128m
     ports:
       - 100.123.30.57:65432:5432
     volumes:
@@ -40,19 +37,6 @@ services:
       - instarchiver_production_postgres_data_backups:/backups
     env_file:
       - ./.envs/.production/.postgres
-    command: >
-      postgres
-      -c shared_buffers=128MB
-      -c effective_cache_size=256MB
-      -c work_mem=4MB
-      -c maintenance_work_mem=64MB
-      -c autovacuum_max_workers=2
-      -c autovacuum_work_mem=32MB
-      -c max_connections=50
-      -c max_parallel_workers=2
-      -c max_parallel_workers_per_gather=1
-      -c max_parallel_maintenance_workers=1
-      -c random_page_cost=1.1
 
   pgbouncer:
     image: edoburu/pgbouncer:latest
