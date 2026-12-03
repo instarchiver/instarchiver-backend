@@ -14,7 +14,6 @@ services:
 
     image: instarchiver_production_django
     restart: unless-stopped
-    mem_limit: 1024m
     volumes:
       - instarchiver_production_django_media:/app/core/media
     depends_on:
@@ -32,7 +31,7 @@ services:
     image: instarchiver_production_postgres
     restart: unless-stopped
     ports:
-      - 100.73.60.108:65432:5432
+      - 100.123.30.57:65432:5432
     volumes:
       - instarchiver_production_postgres_data:/var/lib/postgresql/data
       - instarchiver_production_postgres_data_backups:/backups
@@ -62,13 +61,12 @@ services:
     volumes:
       - instarchiver_production_redis_data:/data
     ports:
-      - 100.73.60.108:64202:6379
+      - 100.123.30.57:64202:6379
 
 
   celeryworker:
     <<: *django
     image: instarchiver_production_celeryworker
-    mem_limit: 1024m
     command: /start-celeryworker
 
   celerybeat:
@@ -79,7 +77,7 @@ services:
   flower:
     <<: *django
     image: instarchiver_production_flower
-    mem_limit: 500m
+    mem_limit: 100m
     command: /start-flower
 
   nginx:
@@ -93,7 +91,7 @@ services:
     volumes:
       - instarchiver_production_django_media:/usr/share/nginx/media:ro
     ports:
-      - 100.73.60.108:64001:80
+      - 100.123.30.57:64001:80
 
   collectstatic:
     <<: *django
