@@ -72,8 +72,6 @@ services:
   celeryworker:
     <<: *django
     image: instarchiver_production_celeryworker
-    mem_limit: 512m
-    cpus: 1.0
     command: /start-celeryworker
 
   celerybeat:

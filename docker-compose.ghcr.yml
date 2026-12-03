@@ -66,8 +66,6 @@ services:
   celeryworker:
     <<: *django
     image: ghcr.io/instarchiver/instarchiver-backend/django:latest
-    mem_limit: 512m
-    cpus: 1.0
     command: /start-celeryworker
 
   celerybeat:
