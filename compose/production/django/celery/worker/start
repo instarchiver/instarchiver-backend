@@ -5,4 +5,9 @@ set -o pipefail
 set -o nounset
 
 
+# --without-gossip: disables worker-to-worker heartbeat chatter over Redis,
+#   which is unused with a single celeryworker container and saves Redis load
+#   and memory.
+# --without-mingle: disables worker-to-worker state sync on startup, which is
+#   also unnecessary for one worker and speeds up boot.
 exec celery -A config.celery_app worker -l INFO --pool=threads --concurrency=2 --without-gossip --without-mingle
