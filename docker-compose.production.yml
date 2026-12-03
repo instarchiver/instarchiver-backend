@@ -61,7 +61,6 @@ services:
   redis:
     image: docker.io/redis:6
     restart: unless-stopped
-    mem_limit: 160m
     volumes:
       - instarchiver_production_redis_data:/data
     ports:
