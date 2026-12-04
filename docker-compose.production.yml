@@ -30,6 +30,7 @@ services:
       dockerfile: ./compose/production/postgres/Dockerfile
     image: instarchiver_production_postgres
     restart: unless-stopped
+    shm_size: 256m
     ports:
       - 100.123.30.57:65432:5432
     volumes:
@@ -37,6 +38,14 @@ services:
       - instarchiver_production_postgres_data_backups:/backups
     env_file:
       - ./.envs/.production/.postgres
+    command: >-
+      postgres
+      -c shared_buffers=256MB
+      -c effective_cache_size=768MB
+      -c work_mem=4MB
+      -c maintenance_work_mem=128MB
+      -c max_connections=40
+      -c random_page_cost=1.1
 
   pgbouncer:
     image: edoburu/pgbouncer:latest
@@ -65,12 +74,14 @@ services:
       - instarchiver_production_redis_data:/data
     ports:
       - 100.123.30.57:64202:6379
-    command: redis-server --maxmemory 64mb --maxmemory-policy volatile-lru
+    command: redis-server --maxmemory 96mb --maxmemory-policy volatile-lru
 
 
   celeryworker:
     <<: *django
     image: instarchiver_production_celeryworker
+    mem_limit: 768m
+    cpus: "0.75"
     command: /start-celeryworker
 
   celerybeat:
@@ -83,6 +94,7 @@ services:
     <<: *django
     image: instarchiver_production_flower
     mem_limit: 256m
+    profiles: ["monitoring"]
     command: /start-flower
 
   nginx:
