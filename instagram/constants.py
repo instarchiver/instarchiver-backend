@@ -67,7 +67,7 @@ RESERVED_INSTAGRAM_SEGMENTS = frozenset(
     },
 )
 INSTAGRAM_USERNAME_RE = re.compile(
-    r"\A[A-Za-z0-9](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9])?\Z",
+    r"\A(?!.*\.\.)[A-Za-z0-9_](?:[A-Za-z0-9._]{0,28}[A-Za-z0-9_])?\Z",
 )
 INSTAGRAM_SHORTCODE_ALPHABET = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"

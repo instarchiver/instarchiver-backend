@@ -1,6 +1,5 @@
 from rest_framework import serializers
 
-from instagram.constants import INSTAGRAM_USERNAME_RE
 from instagram.models import Story
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostArchiveRawOwnerSerializer
@@ -58,9 +57,6 @@ class CreateStorySerializer(serializers.Serializer):
         if not owner_serializer.is_valid():
             raise serializers.ValidationError({"owner": owner_serializer.errors})
         owner_data = owner_serializer.validated_data
-        if not INSTAGRAM_USERNAME_RE.fullmatch(owner_data["username"].strip()):
-            msg = "Enter a valid Instagram username."
-            raise serializers.ValidationError({"owner": {"username": [msg]}})
 
         pk = CreatePostSerializer._validate_raw_pk(value.get("pk"))  # noqa: SLF001
 
