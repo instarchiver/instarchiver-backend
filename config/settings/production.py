@@ -260,5 +260,10 @@ REST_FRAMEWORK = {
 SPECTACULAR_SETTINGS["SERVERS"] = [
     {"url": "https://api.instarchiver.net", "description": "Production server"},
 ]
+
+# Celery
+# ------------------------------------------------------------------------------
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_TASK_STORE_ERRORS_EVEN_IF_IGNORED = True
 # Your stuff...
 # ------------------------------------------------------------------------------
