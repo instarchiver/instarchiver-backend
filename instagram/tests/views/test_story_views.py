@@ -1,5 +1,6 @@
 import hashlib
 import json
+from base64 import urlsafe_b64encode
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -17,6 +18,7 @@ from rest_framework import status
 from rest_framework.test import APIClient
 
 from instagram.models import Story
+from instagram.paginations import SimilarCursorPagination
 from instagram.tests.factories import InstagramUserFactory
 from instagram.tests.factories import StoryFactory
 
@@ -875,7 +877,8 @@ class StorySimilarViewTest(TestCase):
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data["results"]) == 20  # noqa: PLR2004, Default page size
         assert response.data["next"] is not None
-        assert "page=2" in response.data["next"]
+        assert "cursor=" in response.data["next"]
+        assert "page=" not in response.data["next"]
 
     def test_similar_stories_custom_page_size(self):
         """Test custom page size parameter for similar stories."""
@@ -1119,7 +1122,7 @@ class StorySimilarViewTest(TestCase):
         assert response.status_code == status.HTTP_200_OK
 
     def test_similar_stories_page_navigation(self):
-        """Test page navigation with page number pagination."""
+        """Test cursor navigation across similar story pages."""
         user = InstagramUserFactory()
 
         # Create source story with embedding
@@ -1139,14 +1142,24 @@ class StorySimilarViewTest(TestCase):
         assert response.status_code == status.HTTP_200_OK
         assert len(response.data["results"]) == 20  # noqa: PLR2004
         assert response.data["next"] is not None
+        assert "cursor=" in response.data["next"]
+        assert "page=" not in response.data["next"]
         assert response.data["previous"] is None
 
-        # Get second page
-        response = self.client.get(url, {"page": 2})
-        assert response.status_code == status.HTTP_200_OK
-        assert len(response.data["results"]) == 5  # noqa: PLR2004, Remaining stories
-        assert response.data["next"] is None
-        assert response.data["previous"] is not None
+        # Follow next cursor to second page
+        response2 = self.client.get(response.data["next"])
+        assert response2.status_code == status.HTTP_200_OK
+        assert len(response2.data["results"]) == 5  # noqa: PLR2004
+        assert response2.data["next"] is None
+        assert response2.data["previous"] is not None
+        assert "cursor=" not in response2.data["previous"]
+
+        # Follow previous link back to first page
+        back = self.client.get(response2.data["previous"])
+        assert back.status_code == status.HTTP_200_OK
+        assert [s["story_id"] for s in back.data["results"]] == [
+            s["story_id"] for s in response.data["results"]
+        ]
 
     def test_similar_stories_from_multiple_users(self):
         """Test that similar stories from different users are returned."""
@@ -1183,7 +1196,7 @@ class StorySimilarViewTest(TestCase):
         assert hnsw_indexes[0].name == "story_emb_halfvec_hnsw_idx"
 
     def test_similar_stories_runs_no_count_query(self):
-        """SimilarPagination avoids COUNT(*) scans."""
+        """SimilarCursorPagination avoids COUNT(*) scans."""
         user = InstagramUserFactory()
         source_story = StoryFactory(user=user, embedding=[0.1] * 1536)
         StoryFactory.create_batch(3, user=user, embedding=[0.2] * 1536)
@@ -1196,28 +1209,70 @@ class StorySimilarViewTest(TestCase):
             response = self.client.get(url)
 
         assert response.status_code == status.HTTP_200_OK
+        assert "count" not in response.data
         assert not any("COUNT(*)" in q["sql"] for q in ctx.captured_queries)
+        assert any(
+            "set_config('hnsw.iterative_scan', 'strict_order', true)" in q["sql"]
+            for q in ctx.captured_queries
+        )
 
     def test_similar_stories_pagination_edge_cases(self):
-        """Invalid, out-of-range, and empty-result pages return 404."""
+        """Invalid, out-of-range, and empty-result cursors return 404."""
         user = InstagramUserFactory()
         source_story = StoryFactory(user=user, embedding=[0.1] * 1536)
         for _ in range(25):
             StoryFactory(user=user, embedding=[0.2] * 1536)
 
+        def _cursor(raw: str) -> str:
+            return urlsafe_b64encode(raw.encode("ascii")).rstrip(b"=").decode("ascii")
+
         url = reverse(
             "instagram:story_similar",
             kwargs={"story_id": source_story.story_id},
         )
-        for bad_page in ("0", "-1", "abc", "3", "11"):
-            resp = self.client.get(url, {"page": bad_page})
+        empty_cursor = self.client.get(url, {"cursor": ""})
+        assert empty_cursor.status_code == status.HTTP_200_OK
+        assert len(empty_cursor.data["results"]) == 20  # noqa: PLR2004
+
+        for bad_cursor in (
+            "abc",
+            "!!!",
+            "🚀",
+            "bz0yMA=",
+            _cursor("foo"),
+            _cursor("o=0"),
+            _cursor("o=-1"),
+            _cursor("o=00020"),
+            _cursor("o=20&"),
+            _cursor("o=20&r=1"),
+            _cursor("o=200"),
+            _cursor("o=40"),
+        ):
+            resp = self.client.get(url, {"cursor": bad_cursor})
             assert resp.status_code == status.HTTP_404_NOT_FOUND
 
         missing_url = reverse(
             "instagram:story_similar",
             kwargs={"story_id": "9999999999999999999"},
         )
-        assert self.client.get(missing_url, {"page": 2}).status_code == 404  # noqa: PLR2004
+        assert (
+            self.client.get(missing_url, {"cursor": _cursor("o=20")}).status_code
+            == status.HTTP_404_NOT_FOUND
+        )
+
+        page1 = self.client.get(url, {"page_size": 10})
+        page2 = self.client.get(page1.data["next"])
+        assert page2.status_code == status.HTTP_200_OK
+        assert "cursor=" not in page2.data["previous"]
+
+        page3 = self.client.get(page2.data["next"])
+        assert page3.status_code == status.HTTP_200_OK
+        assert "cursor=" in page3.data["previous"]
+        back_to_page2 = self.client.get(page3.data["previous"])
+        assert back_to_page2.status_code == status.HTTP_200_OK
+        assert [s["story_id"] for s in back_to_page2.data["results"]] == [
+            s["story_id"] for s in page2.data["results"]
+        ]
 
     def test_similar_stories_max_results_cap(self):
         """Pagination caps total reachable results at max_results (200)."""
@@ -1233,12 +1288,18 @@ class StorySimilarViewTest(TestCase):
             "instagram:story_similar",
             kwargs={"story_id": source_story.story_id},
         )
-        page2 = self.client.get(url, {"page": 2, "page_size": 100})
+        page1 = self.client.get(url, {"page_size": 100})
+        assert page1.status_code == status.HTTP_200_OK
+        assert len(page1.data["results"]) == 100  # noqa: PLR2004
+        assert page1.data["next"] is not None
+
+        page2 = self.client.get(page1.data["next"])
         assert page2.status_code == status.HTTP_200_OK
         assert len(page2.data["results"]) == 100  # noqa: PLR2004
         assert page2.data["next"] is None
 
-        page3 = self.client.get(url, {"page": 3, "page_size": 100})
+        at_cap = urlsafe_b64encode(b"o=200").rstrip(b"=").decode("ascii")
+        page3 = self.client.get(url, {"cursor": at_cap, "page_size": 100})
         assert page3.status_code == status.HTTP_404_NOT_FOUND
 
     def test_similar_stories_over_40_distinct_embeddings(self):
@@ -1256,11 +1317,20 @@ class StorySimilarViewTest(TestCase):
             kwargs={"story_id": source_story.story_id},
         )
         seen_ids = []
-        for page in (1, 2, 3):
-            resp = self.client.get(url, {"page": page, "page_size": 20})
+
+        page_39 = self.client.get(url, {"page_size": 39})
+        assert page_39.status_code == status.HTTP_200_OK
+        assert len(page_39.data["results"]) == 39  # noqa: PLR2004
+        assert page_39.data["next"] is not None
+
+        next_url = f"{url}?page_size=20"
+        for _ in range(3):
+            resp = self.client.get(next_url)
             assert resp.status_code == status.HTTP_200_OK
             seen_ids.extend(item["story_id"] for item in resp.data["results"])
+            next_url = resp.data["next"]
 
+        assert next_url is None
         assert len(seen_ids) == 60  # noqa: PLR2004
         assert len(set(seen_ids)) == 60  # noqa: PLR2004
 
@@ -1281,11 +1351,14 @@ class StorySimilarViewTest(TestCase):
             "instagram:story_similar",
             kwargs={"story_id": source_story.story_id},
         )
+
         seen_ids = []
-        for page in (1, 2, 3):
-            resp = self.client.get(url, {"page": page, "page_size": 20})
+        next_url = f"{url}?page_size=20"
+        for _ in range(3):
+            resp = self.client.get(next_url)
             assert resp.status_code == status.HTTP_200_OK
             seen_ids.extend(item["story_id"] for item in resp.data["results"])
+            next_url = resp.data["next"]
 
         assert seen_ids == tied_ids
 
@@ -1300,12 +1373,27 @@ class StorySimilarViewTest(TestCase):
             "instagram:story_similar",
             kwargs={"story_id": source_story.story_id},
         )
-        response = self.client.get(url, {"page": 2, "page_size": 25})
+        page1 = self.client.get(url, {"page_size": 25})
+        assert page1.status_code == status.HTTP_200_OK
+        response = self.client.get(page1.data["next"])
         assert response.status_code == status.HTTP_200_OK
 
         with connection.cursor() as cursor:
             cursor.execute("SHOW hnsw.iterative_scan")
             assert cursor.fetchone()[0] == "off"
+
+    def test_similar_cursor_pagination_openapi_schema(self):
+        """OpenAPI schema exposes cursor and page_size without a count field."""
+        paginator = SimilarCursorPagination()
+        params = paginator.get_schema_operation_parameters(None)
+        param_names = [p["name"] for p in params]
+        assert param_names == ["cursor", "page_size"]
+
+        schema = paginator.get_paginated_response_schema(
+            {"type": "array", "items": {}},
+        )
+        assert "count" not in schema["properties"]
+        assert set(schema["properties"].keys()) == {"next", "previous", "results"}
 
     def test_similar_stories_uses_hnsw_index_explain(self):
         """The similarity queryset can use story_emb_halfvec_hnsw_idx."""

@@ -26,7 +26,7 @@ from core.utils.view_tracking import should_count_view
 from instagram.models import Post
 from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
-from instagram.paginations import SimilarPagination
+from instagram.paginations import SimilarCursorPagination
 from instagram.schemas import post_archive_schema
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
@@ -202,7 +202,7 @@ class PostSimilarView(ListAPIView):
     """Get similar posts based on embedding similarity using L2Distance."""
 
     serializer_class = PostListSerializer
-    pagination_class = SimilarPagination
+    pagination_class = SimilarCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     @extend_schema(
@@ -213,7 +213,7 @@ class PostSimilarView(ListAPIView):
         ),
         responses={
             200: PostListSerializer(many=True),
-            404: OpenApiResponse(description="Invalid or out-of-range page"),
+            404: OpenApiResponse(description="Invalid cursor"),
         },
     )
     def get(self, request, *args, **kwargs):

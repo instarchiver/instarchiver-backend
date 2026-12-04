@@ -29,7 +29,7 @@ from instagram.constants import LIST_USER_DEFERRED
 from instagram.constants import STORY_FIELDS
 from instagram.models import Story
 from instagram.models import User as InstagramUser
-from instagram.paginations import SimilarPagination
+from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
 from instagram.schemas import story_archive_schema
 from instagram.serializers.stories import CreateStorySerializer
@@ -164,7 +164,7 @@ class StorySimilarView(ListAPIView):
     """Stories ranked by embedding similarity (L2Distance) to a given story."""
 
     serializer_class = StoryListSerializer
-    pagination_class = SimilarPagination
+    pagination_class = SimilarCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     @extend_schema(
@@ -175,7 +175,7 @@ class StorySimilarView(ListAPIView):
         ),
         responses={
             200: StoryListSerializer(many=True),
-            404: OpenApiResponse(description="Invalid or out-of-range page"),
+            404: OpenApiResponse(description="Invalid cursor"),
         },
     )
     def get(self, request, *args, **kwargs):

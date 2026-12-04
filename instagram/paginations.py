@@ -1,11 +1,12 @@
+from base64 import b64decode
+from base64 import urlsafe_b64encode
+
 from django.db import connections
 from django.db import transaction
 from django.db.models import QuerySet
 from django.db.models.query import EmptyQuerySet
 from rest_framework.exceptions import NotFound
 from rest_framework.pagination import CursorPagination
-from rest_framework.pagination import PageNumberPagination
-from rest_framework.response import Response
 from rest_framework.utils.urls import remove_query_param
 from rest_framework.utils.urls import replace_query_param
 
@@ -75,20 +76,18 @@ class PostAISearchCursorPagination(CursorPagination):
     cursor_query_param = "cursor"
 
 
-DEFAULT_HNSW_EF_SEARCH = 40
+class SimilarCursorPagination(CursorPagination):
+    """Opaque offset-cursor pagination capped at top-K results for similarity views.
 
-
-class SimilarPagination(PageNumberPagination):
-    """Non-counting page pagination capped at top-K results for similarity views.
-
-    Avoids COUNT(*) scans across embedded rows and enables pgvector's
-    strict_order iterative HNSW scan when slicing past default hnsw.ef_search.
+    Avoids COUNT(*) scans, keeps ascending distance ordering intact for HNSW
+    index scans, and enables strict_order iterative scanning on PostgreSQL.
     """
 
     page_size = 20
     page_size_query_param = "page_size"
     max_page_size = 100
     max_results = 200
+    cursor_query_param = "cursor"
     template = None
 
     def to_html(self) -> str:
@@ -97,9 +96,9 @@ class SimilarPagination(PageNumberPagination):
 
     def _fetch_postgres_slice(self, queryset, offset, fetch_limit):
         conn = connections[queryset.db]
-        was_in_atomic = conn.in_atomic_block
+        was_in_tx = conn.in_atomic_block or not conn.get_autocommit()
         prev_iterative = None
-        if was_in_atomic:
+        if was_in_tx:
             with conn.cursor() as cursor:
                 cursor.execute("SELECT current_setting('hnsw.iterative_scan', true)")
                 row = cursor.fetchone()
@@ -113,14 +112,53 @@ class SimilarPagination(PageNumberPagination):
             items = list(queryset[offset : offset + fetch_limit])
 
         # Savepoint rollback already reverts set_config(..., true); only restore
-        # on normal exit so an outer atomic block does not keep strict_order.
-        if was_in_atomic:
+        # on normal exit so an outer transaction does not keep strict_order.
+        if was_in_tx:
             with conn.cursor() as cursor:
                 cursor.execute(
                     "SELECT set_config('hnsw.iterative_scan', %s, true)",
                     [prev_iterative or "off"],
                 )
         return items
+
+    def _decode_offset(self, request) -> int:
+        encoded = request.query_params.get(self.cursor_query_param)
+        if encoded in (None, ""):
+            return 0
+        if "=" in encoded:
+            raise NotFound(self.invalid_cursor_message)
+
+        try:
+            padded = encoded + ("=" * (-len(encoded) % 4))
+            raw = b64decode(
+                padded.encode("ascii"),
+                altchars=b"-_",
+                validate=True,
+            ).decode("ascii")
+        except (TypeError, ValueError) as exc:
+            raise NotFound(self.invalid_cursor_message) from exc
+
+        if not raw.startswith("o="):
+            raise NotFound(self.invalid_cursor_message)
+        raw_offset = raw[2:]
+        if not raw_offset or not raw_offset.isdigit() or raw_offset.startswith("0"):
+            raise NotFound(self.invalid_cursor_message)
+        offset = int(raw_offset)
+        if offset >= self.max_results:
+            raise NotFound(self.invalid_cursor_message)
+        return offset
+
+    def _encode_offset(self, offset: int) -> str:
+        encoded = (
+            urlsafe_b64encode(f"o={offset}".encode("ascii"))
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        return replace_query_param(
+            self.request.build_absolute_uri(),
+            self.cursor_query_param,
+            encoded,
+        )
 
     def paginate_queryset(self, queryset, request, view=None):
         """Slice up to max_results items without running a COUNT(*) query."""
@@ -129,42 +167,15 @@ class SimilarPagination(PageNumberPagination):
         if not page_size:
             return None
 
-        raw_page = request.query_params.get(self.page_query_param)
-        if raw_page in (None, ""):
-            page_number = 1
-        else:
-            try:
-                page_number = int(raw_page)
-            except (TypeError, ValueError) as exc:
-                msg = self.invalid_page_message.format(
-                    page_number=raw_page,
-                    message=str(exc),
-                )
-                raise NotFound(msg) from exc
-            if page_number < 1:
-                msg = self.invalid_page_message.format(
-                    page_number=page_number,
-                    message="Page number must be >= 1",
-                )
-                raise NotFound(msg)
-
-        offset = (page_number - 1) * page_size
-        if offset >= self.max_results:
-            msg = self.invalid_page_message.format(
-                page_number=page_number,
-                message="Page exceeds result limit",
-            )
-            raise NotFound(msg)
+        offset = self._decode_offset(request)
 
         if isinstance(queryset, EmptyQuerySet):
-            if page_number > 1:
-                msg = self.invalid_page_message.format(
-                    page_number=page_number,
-                    message="That page contains no results",
-                )
-                raise NotFound(msg)
-            self.page_number = 1
+            if offset > 0:
+                raise NotFound(self.invalid_cursor_message)
+            self.page_size = page_size
+            self.offset = 0
             self.has_next = False
+            self.has_previous = False
             return []
 
         remaining = self.max_results - offset
@@ -174,71 +185,34 @@ class SimilarPagination(PageNumberPagination):
         if (
             isinstance(queryset, QuerySet)
             and connections[queryset.db].vendor == "postgresql"
-            and offset + fetch_limit > DEFAULT_HNSW_EF_SEARCH
         ):
             items = self._fetch_postgres_slice(queryset, offset, fetch_limit)
         else:
             items = list(queryset[offset : offset + fetch_limit])
 
-        if page_number > 1 and not items:
-            msg = self.invalid_page_message.format(
-                page_number=page_number,
-                message="That page contains no results",
-            )
-            raise NotFound(msg)
+        if offset > 0 and not items:
+            raise NotFound(self.invalid_cursor_message)
 
-        self.page_number = page_number
+        self.page_size = page_size
+        self.offset = offset
         self.has_next = can_have_next and len(items) > page_size
+        self.has_previous = offset > 0
         return items[:page_size]
 
     def get_next_link(self):
-        """Return URL for the next page, or None if no further results remain."""
+        """Return URL for the next cursor page, or None if no results remain."""
         if not self.has_next:
             return None
-        url = self.request.build_absolute_uri()
-        return replace_query_param(url, self.page_query_param, self.page_number + 1)
+        return self._encode_offset(self.offset + self.page_size)
 
     def get_previous_link(self):
-        """Return URL for the previous page, or None on the first page."""
-        if self.page_number <= 1:
+        """Return URL for the previous cursor page, or None on the first page."""
+        if not self.has_previous:
             return None
-        url = self.request.build_absolute_uri()
-        if self.page_number == 2:  # noqa: PLR2004
-            return remove_query_param(url, self.page_query_param)
-        return replace_query_param(url, self.page_query_param, self.page_number - 1)
-
-    def get_paginated_response(self, data):
-        """Return paginated response payload without total count."""
-        return Response(
-            {
-                "next": self.get_next_link(),
-                "previous": self.get_previous_link(),
-                "results": data,
-            },
-        )
-
-    def get_paginated_response_schema(self, schema):
-        """Return OpenAPI schema matching the non-counting response."""
-        return {
-            "type": "object",
-            "required": ["results"],
-            "properties": {
-                "next": {
-                    "type": "string",
-                    "nullable": True,
-                    "format": "uri",
-                    "example": (
-                        f"http://api.example.org/accounts/?{self.page_query_param}=4"
-                    ),
-                },
-                "previous": {
-                    "type": "string",
-                    "nullable": True,
-                    "format": "uri",
-                    "example": (
-                        f"http://api.example.org/accounts/?{self.page_query_param}=2"
-                    ),
-                },
-                "results": schema,
-            },
-        }
+        prev_offset = max(0, self.offset - self.page_size)
+        if prev_offset == 0:
+            return remove_query_param(
+                self.request.build_absolute_uri(),
+                self.cursor_query_param,
+            )
+        return self._encode_offset(prev_offset)

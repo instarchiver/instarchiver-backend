@@ -1,3 +1,4 @@
+from base64 import urlsafe_b64encode
 from unittest.mock import patch
 
 from django.core.cache import cache
@@ -1081,7 +1082,7 @@ class PostSimilarViewTest(TestCase):
         assert len(response.data["results"]) == 2  # noqa: PLR2004
 
     def test_similar_posts_pagination(self):
-        """Test page number pagination works correctly."""
+        """Test cursor pagination works correctly."""
         user = InstagramUserFactory(username="testuser")
 
         # Create source post with embedding
@@ -1099,6 +1100,8 @@ class PostSimilarViewTest(TestCase):
         assert "count" not in response.data
         assert "next" in response.data
         assert "previous" in response.data
+        assert "cursor=" in response.data["next"]
+        assert "page=" not in response.data["next"]
         assert len(response.data["results"]) == 20  # noqa: PLR2004 (default page size)
 
     def test_similar_posts_custom_page_size(self):
@@ -1244,7 +1247,7 @@ class PostSimilarViewTest(TestCase):
 
         assert response.status_code == status.HTTP_200_OK
 
-        # Check page number pagination structure
+        # Check cursor pagination structure
         assert "count" not in response.data
         assert "next" in response.data
         assert "previous" in response.data
@@ -1287,7 +1290,7 @@ class PostSimilarViewTest(TestCase):
         assert response.status_code == status.HTTP_200_OK
 
     def test_similar_posts_page_navigation(self):
-        """Test navigating between pages."""
+        """Test navigating between pages via cursor links."""
         user = InstagramUserFactory(username="testuser")
 
         # Create source post with embedding
@@ -1300,20 +1303,33 @@ class PostSimilarViewTest(TestCase):
         url = reverse("instagram:post_similar", kwargs={"id": source_post.id})
 
         # Get first page
-        response = self.client.get(url, {"page_size": 10})
-        assert response.status_code == status.HTTP_200_OK
-        assert len(response.data["results"]) == 10  # noqa: PLR2004
-        assert response.data["next"] is not None
+        response1 = self.client.get(url, {"page_size": 10})
+        assert response1.status_code == status.HTTP_200_OK
+        assert len(response1.data["results"]) == 10  # noqa: PLR2004
+        assert response1.data["next"] is not None
+        assert "cursor=" in response1.data["next"]
+        assert "page=" not in response1.data["next"]
+        assert response1.data["previous"] is None
 
-        # Get second page
-        response = self.client.get(url, {"page_size": 10, "page": 2})
-        assert response.status_code == status.HTTP_200_OK
-        assert len(response.data["results"]) == 10  # noqa: PLR2004
+        # Get second page via next cursor
+        response2 = self.client.get(response1.data["next"])
+        assert response2.status_code == status.HTTP_200_OK
+        assert len(response2.data["results"]) == 10  # noqa: PLR2004
+        assert response2.data["next"] is not None
+        assert response2.data["previous"] is not None
 
-        # Get third page
-        response = self.client.get(url, {"page_size": 10, "page": 3})
-        assert response.status_code == status.HTTP_200_OK
-        assert len(response.data["results"]) == 5  # noqa: PLR2004 (remaining posts)
+        # Get third page via next cursor
+        response3 = self.client.get(response2.data["next"])
+        assert response3.status_code == status.HTTP_200_OK
+        assert len(response3.data["results"]) == 5  # noqa: PLR2004
+        assert response3.data["next"] is None
+
+        # Navigate back via previous cursor
+        back2 = self.client.get(response3.data["previous"])
+        assert back2.status_code == status.HTTP_200_OK
+        assert [p["id"] for p in back2.data["results"]] == [
+            p["id"] for p in response2.data["results"]
+        ]
 
     def test_similar_posts_from_multiple_users(self):
         """Test that similar posts from different users are returned."""
@@ -1347,7 +1363,7 @@ class PostSimilarViewTest(TestCase):
         assert hnsw_indexes[0].name == "post_emb_halfvec_hnsw_idx"
 
     def test_similar_posts_runs_no_count_query_and_skips_raw_data(self):
-        """SimilarPagination avoids COUNT(*) and lookup skips raw_data."""
+        """SimilarCursorPagination avoids COUNT(*) and lookup skips raw_data."""
         user = InstagramUserFactory(username="testuser")
         source_post = PostFactory(
             user=user,
@@ -1361,6 +1377,7 @@ class PostSimilarViewTest(TestCase):
             response = self.client.get(url)
 
         assert response.status_code == status.HTTP_200_OK
+        assert "count" not in response.data
         sqls = [q["sql"] for q in ctx.captured_queries]
         assert not any("COUNT(*)" in sql for sql in sqls)
         lookup_queries = [
@@ -1384,24 +1401,54 @@ class PostSimilarViewTest(TestCase):
         assert ids == [near_post.id, far_post.id]
 
     def test_similar_posts_pagination_edge_cases(self):
-        """Invalid, out-of-range, and capped pages return 404 or proper links."""
+        """Invalid, out-of-range, and capped cursors return 404 or proper links."""
         user = InstagramUserFactory(username="testuser")
         source_post = PostFactory(user=user, embedding=[0.1] * 1536)
         for _ in range(25):
             PostFactory(user=user, embedding=[0.2] * 1536)
 
+        def _cursor(raw: str) -> str:
+            return urlsafe_b64encode(raw.encode("ascii")).rstrip(b"=").decode("ascii")
+
         url = reverse("instagram:post_similar", kwargs={"id": source_post.id})
-        for bad_page in ("0", "-1", "abc", "last", "3", "11"):
-            resp = self.client.get(url, {"page": bad_page})
+        empty_cursor = self.client.get(url, {"cursor": ""})
+        assert empty_cursor.status_code == status.HTTP_200_OK
+        assert len(empty_cursor.data["results"]) == 20  # noqa: PLR2004
+
+        for bad_cursor in (
+            "abc",
+            "!!!",
+            "🚀",
+            "bz0yMA=",
+            _cursor("foo"),
+            _cursor("o=0"),
+            _cursor("o=-1"),
+            _cursor("o=00020"),
+            _cursor("o=20&"),
+            _cursor("o=20&r=1"),
+            _cursor("o=200"),
+            _cursor("o=40"),
+        ):
+            resp = self.client.get(url, {"cursor": bad_cursor})
             assert resp.status_code == status.HTTP_404_NOT_FOUND
 
-        page2 = self.client.get(url, {"page": 2, "page_size": 10})
-        assert page2.status_code == status.HTTP_200_OK
-        assert "page=" not in page2.data["previous"]
+        missing_url = reverse(
+            "instagram:post_similar",
+            kwargs={"id": "9999999999999999999"},
+        )
+        assert (
+            self.client.get(missing_url, {"cursor": _cursor("o=20")}).status_code
+            == status.HTTP_404_NOT_FOUND
+        )
 
-        page3 = self.client.get(url, {"page": 3, "page_size": 10})
+        page1 = self.client.get(url, {"page_size": 10})
+        page2 = self.client.get(page1.data["next"])
+        assert page2.status_code == status.HTTP_200_OK
+        assert "cursor=" not in page2.data["previous"]
+
+        page3 = self.client.get(page2.data["next"])
         assert page3.status_code == status.HTTP_200_OK
-        assert "page=2" in page3.data["previous"]
+        assert "cursor=" in page3.data["previous"]
 
     def test_similar_posts_max_results_cap(self):
         """Pagination caps total reachable results at max_results (200)."""
@@ -1414,12 +1461,18 @@ class PostSimilarViewTest(TestCase):
             )
 
         url = reverse("instagram:post_similar", kwargs={"id": source_post.id})
-        page2 = self.client.get(url, {"page": 2, "page_size": 100})
+        page1 = self.client.get(url, {"page_size": 100})
+        assert page1.status_code == status.HTTP_200_OK
+        assert len(page1.data["results"]) == 100  # noqa: PLR2004
+        assert page1.data["next"] is not None
+
+        page2 = self.client.get(page1.data["next"])
         assert page2.status_code == status.HTTP_200_OK
         assert len(page2.data["results"]) == 100  # noqa: PLR2004
         assert page2.data["next"] is None
 
-        page3 = self.client.get(url, {"page": 3, "page_size": 100})
+        at_cap = urlsafe_b64encode(b"o=200").rstrip(b"=").decode("ascii")
+        page3 = self.client.get(url, {"cursor": at_cap, "page_size": 100})
         assert page3.status_code == status.HTTP_404_NOT_FOUND
 
     def test_similar_posts_over_40_distinct_embeddings(self):
@@ -1433,12 +1486,21 @@ class PostSimilarViewTest(TestCase):
             )
 
         url = reverse("instagram:post_similar", kwargs={"id": source_post.id})
+
+        page_39 = self.client.get(url, {"page_size": 39})
+        assert page_39.status_code == status.HTTP_200_OK
+        assert len(page_39.data["results"]) == 39  # noqa: PLR2004
+        assert page_39.data["next"] is not None
+
         seen_ids = []
-        for page in (1, 2, 3):
-            resp = self.client.get(url, {"page": page, "page_size": 20})
+        next_url = f"{url}?page_size=20"
+        for _ in range(3):
+            resp = self.client.get(next_url)
             assert resp.status_code == status.HTTP_200_OK
             seen_ids.extend(item["id"] for item in resp.data["results"])
+            next_url = resp.data["next"]
 
+        assert next_url is None
         assert len(seen_ids) == 60  # noqa: PLR2004
         assert len(set(seen_ids)) == 60  # noqa: PLR2004
 
@@ -1456,11 +1518,14 @@ class PostSimilarViewTest(TestCase):
             )
 
         url = reverse("instagram:post_similar", kwargs={"id": source_post.id})
+
         seen_ids = []
-        for page in (1, 2, 3):
-            resp = self.client.get(url, {"page": page, "page_size": 20})
+        next_url = f"{url}?page_size=20"
+        for _ in range(3):
+            resp = self.client.get(next_url)
             assert resp.status_code == status.HTTP_200_OK
             seen_ids.extend(item["id"] for item in resp.data["results"])
+            next_url = resp.data["next"]
 
         assert seen_ids == tied_ids
 
