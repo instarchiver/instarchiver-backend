@@ -260,5 +260,16 @@ REST_FRAMEWORK = {
 SPECTACULAR_SETTINGS["SERVERS"] = [
     {"url": "https://api.instarchiver.net", "description": "Production server"},
 ]
+
+# Celery
+# ------------------------------------------------------------------------------
+CELERY_WORKER_SEND_TASK_EVENTS = env.bool(
+    "CELERY_WORKER_SEND_TASK_EVENTS",
+    default=False,
+)
+CELERY_TASK_SEND_SENT_EVENT = env.bool(
+    "CELERY_TASK_SEND_SENT_EVENT",
+    default=False,
+)
 # Your stuff...
 # ------------------------------------------------------------------------------
