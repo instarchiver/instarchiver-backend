@@ -2,11 +2,13 @@ import logging
 from datetime import timedelta
 
 from django.core.cache import cache
+from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
+from pgvector.django import HalfVectorField
 from pgvector.django import L2Distance
 from rest_framework import filters
 from rest_framework import status
@@ -24,7 +26,7 @@ from core.utils.view_tracking import should_count_view
 from instagram.models import Post
 from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
-from instagram.paginations import PostSimilarPageNumberPagination
+from instagram.paginations import SimilarCursorPagination
 from instagram.schemas import post_archive_schema
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
@@ -200,7 +202,7 @@ class PostSimilarView(ListAPIView):
     """Get similar posts based on embedding similarity using L2Distance."""
 
     serializer_class = PostListSerializer
-    pagination_class = PostSimilarPageNumberPagination
+    pagination_class = SimilarCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     @extend_schema(
@@ -211,33 +213,27 @@ class PostSimilarView(ListAPIView):
         ),
         responses={
             200: PostListSerializer(many=True),
-            404: OpenApiResponse(description="Post not found"),
+            404: OpenApiResponse(description="Invalid cursor"),
         },
     )
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
 
     def get_queryset(self):
-        # Get the post ID from URL parameter
         post_id = self.kwargs.get("id")
-
-        # Get the source post and its embedding
-        try:
-            source_post = Post.objects.get(id=post_id)
-        except Post.DoesNotExist:
+        embedding = (
+            Post.objects.filter(id=post_id).values_list("embedding", flat=True).first()
+        )
+        if embedding is None:
             return Post.objects.none()
 
-        # If source post has no embedding, return empty queryset
-        if source_post.embedding is None:
-            return Post.objects.none()
-
-        # Find similar posts using L2Distance
+        distance = L2Distance(
+            Cast("embedding", HalfVectorField(dimensions=1536)),
+            embedding,
+        )
         return (
             Post.detail_queryset()
             .filter(embedding__isnull=False)
-            .exclude(id=post_id)  # Exclude the source post itself
-            .annotate(
-                similarity_score=1 - L2Distance("embedding", source_post.embedding),
-            )
-            .order_by("-similarity_score")
+            .exclude(id=post_id)
+            .order_by(distance, "id")
         )
