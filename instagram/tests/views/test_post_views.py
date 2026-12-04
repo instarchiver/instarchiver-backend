@@ -1,7 +1,10 @@
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import connection
 from django.test import TestCase
+from django.test import override_settings
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -1047,6 +1050,7 @@ class PostSimilarViewTest(TestCase):
 
     def setUp(self):
         """Set up test client and common test data."""
+        cache.clear()
         self.client = APIClient()
 
     def test_similar_posts_success(self):
@@ -1332,3 +1336,54 @@ class PostSimilarViewTest(TestCase):
         usernames = {post["user"]["username"] for post in results}
         assert "user1" in usernames
         assert "user2" in usernames
+
+    def test_similar_posts_uses_cache_and_isolates_ids_and_hosts(self):
+        """Repeat requests hit cache; distinct IDs and hosts get separate entries."""
+        user = InstagramUserFactory(username="cacheuser")
+        post1 = PostFactory(user=user, embedding=[0.1] * 1536)
+        post2 = PostFactory(user=user, embedding=[0.9] * 1536)
+        post3 = PostFactory(user=user, embedding=[1.0] * 1536)
+        url1 = reverse("instagram:post_similar", kwargs={"id": post1.id})
+        url2 = reverse("instagram:post_similar", kwargs={"id": post2.id})
+
+        resp1 = self.client.get(url1)
+        assert resp1.status_code == status.HTTP_200_OK
+        assert resp1.data["results"][0]["id"] == post2.id
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp1_cached = self.client.get(url1)
+        assert len(ctx.captured_queries) == 0
+        assert resp1_cached.data == resp1.data
+
+        resp2 = self.client.get(url2)
+        assert resp2.status_code == status.HTTP_200_OK
+        assert resp2.data["results"][0]["id"] == post3.id
+        assert resp2.data != resp1.data
+
+        with override_settings(ALLOWED_HOSTS=["*"], USE_X_FORWARDED_HOST=True):
+            forged = self.client.get(
+                url1,
+                {"page_size": 1},
+                headers={"x-forwarded-host": "evil.example"},
+            )
+            assert "evil.example" in forged.data["next"]
+            normal = self.client.get(url1, {"page_size": 1})
+            assert "evil.example" not in normal.data["next"]
+
+    def test_similar_posts_empty_results_are_not_cached(self):
+        """Empty similarity responses are skipped so new embeddings are not hidden."""
+        user = InstagramUserFactory(username="emptycacheuser")
+        post = PostFactory(user=user, embedding=None)
+        PostFactory(user=user, embedding=[0.1] * 1536)
+
+        url = reverse("instagram:post_similar", kwargs={"id": post.id})
+        resp1 = self.client.get(url)
+        assert resp1.status_code == status.HTTP_200_OK
+        assert resp1.data["results"] == []
+
+        post.embedding = [0.1] * 1536
+        post.save(update_fields=["embedding"])
+
+        resp2 = self.client.get(url)
+        assert resp2.status_code == status.HTTP_200_OK
+        assert len(resp2.data["results"]) == 1

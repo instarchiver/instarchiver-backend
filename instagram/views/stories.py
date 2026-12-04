@@ -1,6 +1,9 @@
+import hashlib
+import json
 import logging
 from datetime import timedelta
 
+from django.core.cache import cache
 from django.db.models import Exists
 from django.db.models import OuterRef
 from django.db.models import Prefetch
@@ -143,6 +146,7 @@ class StoryDetailView(RetrieveAPIView):
     serializer_class = StoryDetailSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
     lookup_field = "story_id"
+    cache_ttl = 30
 
     def get_queryset(self):
         users = _annotated_users().defer(*DETAIL_USER_DEFERRED)
@@ -150,17 +154,36 @@ class StoryDetailView(RetrieveAPIView):
             Prefetch("user", queryset=users),
         )
 
-    def retrieve(self, request, *args, **kwargs):
-        response = super().retrieve(request, *args, **kwargs)
-        story_id = kwargs.get(self.lookup_field)
+    def _get_cache_key(self, request, story_id):
+        key_source = json.dumps([request.build_absolute_uri("/"), story_id])
+        md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
+        return f"story_detail_{md5_hash}"
+
+    def _track_view(self, request, story_id):
         if should_count_view("story", story_id, get_client_ip(request)):
             increment_story_view_count.delay(story_id)
+
+    def retrieve(self, request, *args, **kwargs):
+        story_id = kwargs.get(self.lookup_field)
+        cache_key = self._get_cache_key(request, story_id)
+        cached_response = cache.get(cache_key)
+        if cached_response is not None:
+            self._track_view(request, story_id)
+            return Response(cached_response)
+
+        response = super().retrieve(request, *args, **kwargs)
+        if response.status_code == status.HTTP_200_OK:
+            cache.set(cache_key, response.data, self.cache_ttl)
+        self._track_view(request, story_id)
         return response
 
 
-class StorySimilarView(ListAPIView):
+class StorySimilarView(CachedListMixin, ListAPIView):
     """Stories ranked by embedding similarity (L2Distance) to a given story."""
 
+    cache_prefix = "story_similar"
+    cache_ttl = 300
+    cache_empty_results = False
     serializer_class = StoryListSerializer
     pagination_class = StorySimilarPageNumberPagination
     permission_classes = [IsAuthenticatedOrReadOnly]

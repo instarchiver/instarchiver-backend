@@ -196,9 +196,12 @@ class PostAISearchView(ListAPIView):
         return super().get(request, *args, **kwargs)
 
 
-class PostSimilarView(ListAPIView):
+class PostSimilarView(CachedListMixin, ListAPIView):
     """Get similar posts based on embedding similarity using L2Distance."""
 
+    cache_prefix = "post_similar"
+    cache_ttl = 300
+    cache_empty_results = False
     serializer_class = PostListSerializer
     pagination_class = PostSimilarPageNumberPagination
     permission_classes = [IsAuthenticatedOrReadOnly]

@@ -470,7 +470,9 @@ class StoryListViewTest(TestCase):
 
     def _make_cache_key(self, params: dict) -> str:
         """Helper to replicate the cache key logic from CachedListMixin."""
-        key_source = json.dumps(["http://testserver/", sorted(params.items())])
+        key_source = json.dumps(
+            [f"http://testserver{self.url}", sorted(params.items())],
+        )
         md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
         return "story_list_" + md5_hash
 
@@ -808,12 +810,63 @@ class StoryDetailViewTest(TestCase):
         assert response.status_code == status.HTTP_404_NOT_FOUND
         mock_delay.assert_not_called()
 
+    def test_retrieve_story_uses_cache_on_repeat_request(self):
+        """Second request to the same story detail hits cache without DB queries."""
+        story = StoryFactory()
+        url = reverse("instagram:story_detail", kwargs={"story_id": story.story_id})
+
+        resp1 = self.client.get(url)
+        assert resp1.status_code == status.HTTP_200_OK
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp2 = self.client.get(url)
+
+        assert resp2.status_code == status.HTTP_200_OK
+        assert resp2.data == resp1.data
+        assert len(ctx.captured_queries) == 0
+
+    @patch("instagram.views.stories.increment_story_view_count.delay")
+    def test_view_from_different_ip_triggers_on_cache_hit(self, mock_delay):
+        """View tracking still runs for a new IP when story detail hits cache."""
+        story = StoryFactory()
+        url = reverse("instagram:story_detail", kwargs={"story_id": story.story_id})
+
+        self.client.get(url, REMOTE_ADDR="1.1.1.1")
+        with CaptureQueriesContext(connection) as ctx:
+            self.client.get(url, REMOTE_ADDR="2.2.2.2")
+
+        assert len(ctx.captured_queries) == 0
+        assert mock_delay.call_count == 2  # noqa: PLR2004
+
+    def test_retrieve_story_cache_isolated_across_ids_and_hosts(self):
+        """Distinct story IDs and forwarded hosts do not share cache entries."""
+        story1 = StoryFactory()
+        story2 = StoryFactory()
+        url1 = reverse("instagram:story_detail", kwargs={"story_id": story1.story_id})
+        url2 = reverse("instagram:story_detail", kwargs={"story_id": story2.story_id})
+
+        resp1 = self.client.get(url1)
+        resp2 = self.client.get(url2)
+        assert resp1.data["story_id"] == story1.story_id
+        assert resp2.data["story_id"] == story2.story_id
+
+        with override_settings(ALLOWED_HOSTS=["*"], USE_X_FORWARDED_HOST=True):
+            self.client.get(url1, headers={"x-forwarded-host": "other.example"})
+            with CaptureQueriesContext(connection) as ctx:
+                resp_alt = self.client.get(
+                    url1,
+                    headers={"x-forwarded-host": "other.example"},
+                )
+            assert len(ctx.captured_queries) == 0
+            assert resp_alt.status_code == status.HTTP_200_OK
+
 
 class StorySimilarViewTest(TestCase):
     """Test suite for StorySimilarView endpoint."""
 
     def setUp(self):
         """Set up test client and common test data."""
+        cache.clear()
         self.client = APIClient()
 
     def test_similar_stories_success(self):
@@ -1168,6 +1221,57 @@ class StorySimilarViewTest(TestCase):
         usernames = {story["user"]["username"] for story in results}
         assert "user1" in usernames
         assert "user2" in usernames
+
+    def test_similar_stories_uses_cache_and_isolates_ids_and_hosts(self):
+        """Repeat requests hit cache; distinct IDs and hosts get separate entries."""
+        user = InstagramUserFactory()
+        story1 = StoryFactory(user=user, embedding=[0.1] * 1536)
+        story2 = StoryFactory(user=user, embedding=[0.9] * 1536)
+        story3 = StoryFactory(user=user, embedding=[1.0] * 1536)
+        url1 = reverse("instagram:story_similar", kwargs={"story_id": story1.story_id})
+        url2 = reverse("instagram:story_similar", kwargs={"story_id": story2.story_id})
+
+        resp1 = self.client.get(url1)
+        assert resp1.status_code == status.HTTP_200_OK
+        assert resp1.data["results"][0]["story_id"] == story2.story_id
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp1_cached = self.client.get(url1)
+        assert len(ctx.captured_queries) == 0
+        assert resp1_cached.data == resp1.data
+
+        resp2 = self.client.get(url2)
+        assert resp2.status_code == status.HTTP_200_OK
+        assert resp2.data["results"][0]["story_id"] == story3.story_id
+        assert resp2.data != resp1.data
+
+        with override_settings(ALLOWED_HOSTS=["*"], USE_X_FORWARDED_HOST=True):
+            forged = self.client.get(
+                url1,
+                {"page_size": 1},
+                headers={"x-forwarded-host": "evil.example"},
+            )
+            assert "evil.example" in forged.data["next"]
+            normal = self.client.get(url1, {"page_size": 1})
+            assert "evil.example" not in normal.data["next"]
+
+    def test_similar_stories_empty_results_are_not_cached(self):
+        """Empty similarity responses are skipped so new embeddings are not hidden."""
+        user = InstagramUserFactory()
+        story = StoryFactory(user=user, embedding=None)
+        StoryFactory(user=user, embedding=[0.1] * 1536)
+
+        url = reverse("instagram:story_similar", kwargs={"story_id": story.story_id})
+        resp1 = self.client.get(url)
+        assert resp1.status_code == status.HTTP_200_OK
+        assert resp1.data["results"] == []
+
+        story.embedding = [0.1] * 1536
+        story.save(update_fields=["embedding"])
+
+        resp2 = self.client.get(url)
+        assert resp2.status_code == status.HTTP_200_OK
+        assert len(resp2.data["results"]) == 1
 
 
 def _select_lists(queries, table):
