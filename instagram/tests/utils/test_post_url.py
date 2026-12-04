@@ -29,6 +29,10 @@ from instagram.utils import validate_instagram_username
             ("https://www.instagram.com/Alice.Example/p/AbC123/", "AbC123"),
         ),
         (
+            "https://www.instagram.com/sofia1801_/p/AbC123/",
+            ("https://www.instagram.com/sofia1801_/p/AbC123/", "AbC123"),
+        ),
+        (
             "https://www.instagram.com/bob_1/tv/TvCode1/",
             ("https://www.instagram.com/bob_1/tv/TvCode1/", "TvCode1"),
         ),
@@ -85,8 +89,23 @@ def test_shortcode_to_media_id():
 
 def test_validate_instagram_username():
     assert validate_instagram_username(" @Alice.Doe_1 ") == "alice.doe_1"
+    assert validate_instagram_username("sofia1801_") == "sofia1801_"
+    assert validate_instagram_username("_sofia") == "_sofia"
+    assert validate_instagram_username("_") == "_"
+    assert validate_instagram_username("__") == "__"
+    assert validate_instagram_username("a" * 29 + "_") == "a" * 29 + "_"
+    assert validate_instagram_username("_" * 30) == "_" * 30
+
     assert validate_instagram_username("@@alice") is None
     assert validate_instagram_username("../admin") is None
     assert validate_instagram_username("alice..bob") is None
+    assert validate_instagram_username("_.._") is None
+    assert validate_instagram_username("a.._") is None
+    assert validate_instagram_username(".alice") is None
+    assert validate_instagram_username("alice.") is None
+    assert validate_instagram_username("_.") is None
+    assert validate_instagram_username("._") is None
+    assert validate_instagram_username("a" * 30 + "_") is None
+    assert validate_instagram_username("_" * 31) is None
     assert validate_instagram_username("stories") is None
     assert validate_instagram_username(123) is None

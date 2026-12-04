@@ -130,6 +130,15 @@ class StoryArchiveViewTest(TestCase):
         mock_thumb.assert_called_once_with(story.story_id)
         mock_media.assert_called_once_with(story.story_id)
 
+    def test_trailing_underscore_owner_is_archived(self, *mocks):
+        raw = _raw_story(
+            url=f"https://www.instagram.com/stories/sofia1801_/{STORY_PK}/",
+        )
+        raw["owner"]["username"] = "sofia1801_"
+        archive_request = self._archive(raw)
+        assert archive_request.status == StoryArchiveRequest.STATUS_SUCCESS
+        assert archive_request.story.user.username == "sofia1801_"
+
     def test_video_story_uses_video_url_and_cover(self, *mocks):
         story = self._archive(_video_story()).story
         assert story.story_id == _story_id(VIDEO_URL)
@@ -173,6 +182,10 @@ class StoryArchiveViewTest(TestCase):
     def test_invalid_payloads_return_400_and_are_not_logged(self, *mocks):
         bad_owner = _raw_story()
         bad_owner["owner"]["username"] = "bad user!"
+        double_dot_owner = _raw_story()
+        double_dot_owner["owner"]["username"] = "_.._"
+        reserved_owner = _raw_story()
+        reserved_owner["owner"]["username"] = "stories"
         no_owner = _raw_story()
         del no_owner["owner"]
         two_items = _raw_story()
@@ -185,6 +198,8 @@ class StoryArchiveViewTest(TestCase):
             {"raw": _raw_story(pk="abc")},
             {"raw": _raw_story(url=["not", "a", "string"])},
             {"raw": bad_owner},
+            {"raw": double_dot_owner},
+            {"raw": reserved_owner},
             {"raw": no_owner},
             {"raw": two_items},
             {"raw": _raw_story(media=[{"mediaType": "image", "imageUrl": ""}])},

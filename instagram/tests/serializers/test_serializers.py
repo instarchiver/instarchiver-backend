@@ -105,6 +105,28 @@ class TestPostArchiveRawOwnerSerializer(TestCase):
         )
         assert serializer.is_valid(), serializer.errors
 
+    def test_accepts_leading_and_trailing_underscores(self):
+        for username in ("sofia1801_", "_sofia"):
+            serializer = PostArchiveRawOwnerSerializer(
+                data={"id": "123", "username": username},
+            )
+            assert serializer.is_valid(), (username, serializer.errors)
+
+    def test_rejects_invalid_or_reserved_usernames(self):
+        for username in (
+            "_.._",
+            "../../evil",
+            "stories",
+            ".alice",
+            "alice.",
+            "a" * 31,
+        ):
+            serializer = PostArchiveRawOwnerSerializer(
+                data={"id": "123", "username": username},
+            )
+            assert not serializer.is_valid(), username
+            assert "username" in serializer.errors
+
 
 class TestCreatePostSerializer(TestCase):
     """Tests for CreatePostSerializer."""

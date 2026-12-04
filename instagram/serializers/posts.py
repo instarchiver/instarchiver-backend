@@ -1,9 +1,11 @@
 from rest_framework import serializers
 
+from instagram.constants import INSTAGRAM_USERNAME_RE
 from instagram.constants import MAX_MEDIA_URL_LENGTH
 from instagram.constants import MAX_PG_INT
 from instagram.constants import MAX_POST_ID_LENGTH
 from instagram.constants import MAX_RAW_MEDIA_ITEMS
+from instagram.constants import RESERVED_INSTAGRAM_SEGMENTS
 from instagram.constants import SUPPORTED_RAW_MEDIA_TYPES
 from instagram.models import Post
 from instagram.models import PostMedia
@@ -44,6 +46,16 @@ class PostArchiveRawOwnerSerializer(serializers.Serializer):
         allow_blank=True,
         default="",
     )
+
+    def validate_username(self, value):
+        """Ensure the owner username matches Instagram username rules."""
+        if (
+            not INSTAGRAM_USERNAME_RE.fullmatch(value)
+            or value.lower() in RESERVED_INSTAGRAM_SEGMENTS
+        ):
+            msg = "Enter a valid Instagram username."
+            raise serializers.ValidationError(msg)
+        return value
 
 
 class PostArchiveRawMediaSerializer(serializers.Serializer):
