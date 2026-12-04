@@ -7,6 +7,8 @@ from sentry_sdk.integrations.django import DjangoIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.redis import RedisIntegration
 
+from core.utils.sentry import build_traces_sampler
+
 from .base import *  # noqa: F403
 from .base import DATABASES
 from .base import INSTALLED_APPS
@@ -241,11 +243,13 @@ sentry_sdk.init(
     dsn=SENTRY_DSN,
     integrations=integrations,
     environment=env("SENTRY_ENVIRONMENT", default="production"),
-    traces_sample_rate=env.float("SENTRY_TRACES_SAMPLE_RATE", default=1.0),
+    traces_sampler=build_traces_sampler(
+        env.float("SENTRY_TRACES_SAMPLE_RATE", default=0.05),
+    ),
     # Profiles only run while a span is active, so this needs traces turned on.
     profile_session_sample_rate=env.float(
         "SENTRY_PROFILE_SESSION_SAMPLE_RATE",
-        default=1.0,
+        default=0.0,
     ),
     profile_lifecycle="trace",
 )
