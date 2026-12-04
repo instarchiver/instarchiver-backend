@@ -8,7 +8,9 @@ from django.db.models import Q
 from PIL import Image as PILImage
 from PIL import ImageOps
 
+from core.utils.pruning import prune_old_rows
 from instagram.models import Story
+from instagram.models.story import UserUpdateStoryLog
 from instagram.models.story import is_video_filename
 from instagram.utils import generate_blur_data_url_from_image
 
@@ -326,3 +328,24 @@ def periodic_moderate_story_content():
     """
     stories = Story.objects.filter(thumbnail__gt="", moderated_at__isnull=True)
     return _queue_each(moderate_story_content, stories)
+
+
+@shared_task(ignore_result=True)
+def prune_old_user_update_story_logs(
+    days: int = 30,
+    batch_size: int = 5000,
+    max_batches: int = 20,
+) -> dict[str, int | bool]:
+    """Delete UserUpdateStoryLog rows older than days in bounded batches.
+
+    Run periodically by Celery Beat.
+    """
+    result = prune_old_rows(
+        UserUpdateStoryLog,
+        lock_key="lock:prune_old_user_update_story_logs",
+        days=days,
+        batch_size=batch_size,
+        max_batches=max_batches,
+    )
+    logger.info("Pruned UserUpdateStoryLog: %s", result)
+    return result

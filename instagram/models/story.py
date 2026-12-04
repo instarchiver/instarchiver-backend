@@ -241,6 +241,12 @@ class UserUpdateStoryLog(models.Model):
         verbose_name = "User Update Story Log"
         verbose_name_plural = "User Update Story Logs"
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(
+                fields=["created_at"],
+                name="story_update_log_created_idx",
+            ),
+        ]
 
     def __str__(self):
         return f"Story Update for {self.user.username} - {self.status}"
