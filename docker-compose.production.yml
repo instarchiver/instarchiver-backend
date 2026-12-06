@@ -14,6 +14,7 @@ services:
 
     image: instarchiver_production_django
     restart: unless-stopped
+    mem_limit: 1024m
     volumes:
       - instarchiver_production_django_media:/app/core/media
     depends_on:
@@ -31,7 +32,7 @@ services:
     image: instarchiver_production_postgres
     restart: unless-stopped
     ports:
-      - 100.123.30.57:65432:5432
+      - 100.73.60.108:65432:5432
     volumes:
       - instarchiver_production_postgres_data:/var/lib/postgresql/data
       - instarchiver_production_postgres_data_backups:/backups
@@ -41,15 +42,12 @@ services:
   pgbouncer:
     image: edoburu/pgbouncer:latest
     restart: unless-stopped
-    mem_limit: 64m
     env_file:
       - ./.envs/.production/.postgres
     environment:
       - DB_HOST=postgres
       - AUTH_TYPE=scram-sha-256
       - POOL_MODE=transaction
-      - DEFAULT_POOL_SIZE=10
-      - MAX_CLIENT_CONN=100
     depends_on:
       - postgres
     healthcheck:
@@ -64,25 +62,24 @@ services:
     volumes:
       - instarchiver_production_redis_data:/data
     ports:
-      - 100.123.30.57:64202:6379
-    command: redis-server --maxmemory 64mb --maxmemory-policy volatile-lru
+      - 100.73.60.108:64202:6379
 
 
   celeryworker:
     <<: *django
     image: instarchiver_production_celeryworker
+    mem_limit: 1024m
     command: /start-celeryworker
 
   celerybeat:
     <<: *django
     image: instarchiver_production_celerybeat
-    mem_limit: 256m
     command: /start-celerybeat
 
   flower:
     <<: *django
     image: instarchiver_production_flower
-    mem_limit: 256m
+    mem_limit: 500m
     command: /start-flower
 
   nginx:
@@ -91,13 +88,12 @@ services:
       dockerfile: ./compose/production/nginx/Dockerfile
     image: instarchiver_production_nginx
     restart: unless-stopped
-    mem_limit: 64m
     depends_on:
       - django
     volumes:
       - instarchiver_production_django_media:/usr/share/nginx/media:ro
     ports:
-      - 100.123.30.57:64001:80
+      - 100.73.60.108:64001:80
 
   collectstatic:
     <<: *django
