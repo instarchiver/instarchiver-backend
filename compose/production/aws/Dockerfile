@@ -1,4 +1,4 @@
-FROM docker.io/amazon/aws-cli:2.42.7
+FROM docker.io/amazon/aws-cli:2.43.2
 
 # Clear entrypoint to allow custom commands
 ENTRYPOINT []
