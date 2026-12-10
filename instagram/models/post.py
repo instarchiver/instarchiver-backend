@@ -3,6 +3,7 @@ import uuid
 from functools import partial
 from io import BytesIO
 
+from django.contrib.postgres.indexes import OpClass
 from django.core.files.base import ContentFile
 from django.db import models
 from django.db import transaction
@@ -11,7 +12,10 @@ from django.db.models import F
 from django.db.models import OuterRef
 from django.db.models import Prefetch
 from django.db.models import Q
+from django.db.models.functions import Cast
 from django.utils import timezone
+from pgvector.django import HalfVectorField
+from pgvector.django import HnswIndex
 from pgvector.django import VectorField
 from PIL import Image as PILImage
 from PIL import ImageOps
@@ -109,6 +113,15 @@ class Post(InstagramModerationMixin, ViewCountMixin):
     class Meta:
         indexes = [
             models.Index(fields=["post_created_at"], name="post_post_created_at_idx"),
+            HnswIndex(
+                OpClass(
+                    Cast("embedding", HalfVectorField(dimensions=1536)),
+                    name="halfvec_l2_ops",
+                ),
+                name="post_emb_halfvec_hnsw_idx",
+                m=16,
+                ef_construction=64,
+            ),
         ]
 
     def __str__(self):
