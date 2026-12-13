@@ -1,11 +1,11 @@
 from collections.abc import Callable
 from typing import Any
 
-IGNORED_TRACE_PATHS = ("/health/", "/prometheus/")
+IGNORED_TRACE_PATHS = ("/health/", "/prometheus/", "/static/")
 
 
 def build_traces_sampler(sample_rate: float) -> Callable[[dict[str, Any]], float]:
-    """Return a Sentry traces_sampler that drops health/metrics noise.
+    """Return a Sentry traces_sampler that drops health, metrics, and static noise.
 
     Ignores incoming parent_sampled decisions so client sentry-trace headers
     cannot force 100% tracing on backend requests.
