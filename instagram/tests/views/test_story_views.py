@@ -8,6 +8,7 @@ from django.db import connection
 from django.db import transaction
 from django.db.models.functions import Cast
 from django.test import TestCase
+from django.test import TransactionTestCase
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
@@ -1373,10 +1374,19 @@ class StorySimilarViewTest(TestCase):
             "instagram:story_similar",
             kwargs={"story_id": source_story.story_id},
         )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('hnsw.iterative_scan', 'off', true)")
+
         page1 = self.client.get(url, {"page_size": 25})
         assert page1.status_code == status.HTTP_200_OK
-        response = self.client.get(page1.data["next"])
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(page1.data["next"])
         assert response.status_code == status.HTTP_200_OK
+        assert len(response.data["results"]) == 20  # noqa: PLR2004
+        assert any(
+            "set_config('hnsw.iterative_scan', 'strict_order', true)" in q["sql"]
+            for q in ctx.captured_queries
+        )
 
         with connection.cursor() as cursor:
             cursor.execute("SHOW hnsw.iterative_scan")
@@ -1486,3 +1496,55 @@ class StoryQueryColumnsTest(TestCase):
             _select_lists(page_queries, "instagram_story"),
             _select_lists(queries, "instagram_user"),
         )
+
+
+class SimilarCursorPaginationTransactionTest(TransactionTestCase):
+    """Transaction-level checks for SimilarCursorPagination GUC handling."""
+
+    def _similarity_queryset(self):
+        return Story.objects.filter(embedding__isnull=False).order_by(
+            L2Distance(
+                Cast("embedding", HalfVectorField(dimensions=1536)),
+                [0.1] * 1536,
+            ),
+            "story_id",
+        )
+
+    def test_unset_guc_on_fresh_connection_restores_default(self):
+        """When pgvector was not loaded before an atomic block, restore reset_val."""
+        connection.close()
+        qs = self._similarity_queryset()
+
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT current_setting('hnsw.iterative_scan', true)")
+                assert cursor.fetchone()[0] is None
+
+            SimilarCursorPagination()._fetch_postgres_slice(qs, 0, 1)  # noqa: SLF001
+
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT setting, reset_val FROM pg_settings "
+                    "WHERE name = 'hnsw.iterative_scan'",
+                )
+                setting, reset_val = cursor.fetchone()
+                assert setting == reset_val
+
+    def test_autocommit_does_not_leak_iterative_scan(self):
+        """Autocommit requests keep strict_order scoped to the internal atomic block."""
+        assert not connection.in_atomic_block
+        assert connection.get_autocommit()
+        qs = self._similarity_queryset()
+
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET hnsw.iterative_scan = 'off'")
+
+            SimilarCursorPagination()._fetch_postgres_slice(qs, 0, 1)  # noqa: SLF001
+
+            with connection.cursor() as cursor:
+                cursor.execute("SHOW hnsw.iterative_scan")
+                assert cursor.fetchone()[0] == "off"
+        finally:
+            with connection.cursor() as cursor:
+                cursor.execute("RESET hnsw.iterative_scan")
