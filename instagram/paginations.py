@@ -117,7 +117,7 @@ class SimilarCursorPagination(CursorPagination):
             with conn.cursor() as cursor:
                 cursor.execute(
                     "SELECT set_config('hnsw.iterative_scan', %s, true)",
-                    [prev_iterative or "off"],
+                    [prev_iterative or None],
                 )
         return items
 
