@@ -4,11 +4,13 @@ from datetime import timedelta
 from django.db.models import Exists
 from django.db.models import OuterRef
 from django.db.models import Prefetch
+from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
+from pgvector.django import HalfVectorField
 from pgvector.django import L2Distance
 from rest_framework import filters
 from rest_framework import status
@@ -27,8 +29,8 @@ from instagram.constants import LIST_USER_DEFERRED
 from instagram.constants import STORY_FIELDS
 from instagram.models import Story
 from instagram.models import User as InstagramUser
+from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
-from instagram.paginations import StorySimilarPageNumberPagination
 from instagram.schemas import story_archive_schema
 from instagram.serializers.stories import CreateStorySerializer
 from instagram.serializers.stories import StoryDetailSerializer
@@ -162,7 +164,7 @@ class StorySimilarView(ListAPIView):
     """Stories ranked by embedding similarity (L2Distance) to a given story."""
 
     serializer_class = StoryListSerializer
-    pagination_class = StorySimilarPageNumberPagination
+    pagination_class = SimilarCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
 
     @extend_schema(
@@ -173,7 +175,7 @@ class StorySimilarView(ListAPIView):
         ),
         responses={
             200: StoryListSerializer(many=True),
-            404: OpenApiResponse(description="Story not found"),
+            404: OpenApiResponse(description="Invalid cursor"),
         },
     )
     def get(self, request, *args, **kwargs):
@@ -191,10 +193,14 @@ class StorySimilarView(ListAPIView):
             return Story.objects.none()
 
         users = _annotated_users().defer(*LIST_USER_DEFERRED)
+        distance = L2Distance(
+            Cast("embedding", HalfVectorField(dimensions=1536)),
+            embedding,
+        )
         return (
             Story.objects.filter(embedding__isnull=False)
             .exclude(story_id=story_id)
             .only(*STORY_FIELDS)
             .prefetch_related(Prefetch("user", queryset=users))
-            .order_by(L2Distance("embedding", embedding), "story_id")
+            .order_by(distance, "story_id")
         )

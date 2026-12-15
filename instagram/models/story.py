@@ -1,10 +1,14 @@
 import logging
 import uuid
 
+from django.contrib.postgres.indexes import OpClass
 from django.core.files.base import ContentFile
 from django.db import models
 from django.db import transaction
+from django.db.models.functions import Cast
 from django.utils import timezone
+from pgvector.django import HalfVectorField
+from pgvector.django import HnswIndex
 from pgvector.django import VectorField
 
 from core.utils.openai import moderate_image_content
@@ -63,7 +67,18 @@ class Story(InstagramModerationMixin, ViewCountMixin):
     class Meta:
         verbose_name = "Story"
         verbose_name_plural = "Stories"
-        indexes = [models.Index(fields=["created_at"], name="story_created_at_idx")]
+        indexes = [
+            models.Index(fields=["created_at"], name="story_created_at_idx"),
+            HnswIndex(
+                OpClass(
+                    Cast("embedding", HalfVectorField(dimensions=1536)),
+                    name="halfvec_l2_ops",
+                ),
+                name="story_emb_halfvec_hnsw_idx",
+                m=16,
+                ef_construction=64,
+            ),
+        ]
 
     def __str__(self):
         return f"{self.user.username} - {self.story_id}"
