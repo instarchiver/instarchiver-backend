@@ -97,13 +97,4 @@ RUN DATABASE_URL="" \
   DJANGO_SETTINGS_MODULE="config.settings.test" \
   python manage.py compilemessages
 
-RUN DATABASE_URL="postgres://build:build@localhost:5432/build" \
-  DJANGO_SETTINGS_MODULE="config.settings.production" \
-  DJANGO_SECRET_KEY="build-time-dummy" \
-  DJANGO_ADMIN_URL="admin/" \
-  MAILGUN_API_KEY="build-time-dummy" \
-  MAILGUN_DOMAIN="example.com" \
-  SENTRY_DSN="" \
-  python manage.py collectstatic --noinput --clear
-
 ENTRYPOINT ["/entrypoint"]

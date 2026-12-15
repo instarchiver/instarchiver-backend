@@ -20,7 +20,7 @@ STRIPPED_ENV_KEYS = (
 
 
 def _build_production_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    """Return a clean environment matching the production Dockerfile build args."""
+    """Return a clean environment for loading production settings."""
     env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV_KEYS}
     env.update(
         {
@@ -52,7 +52,7 @@ def _run_production_python(script: str, extra_env: dict[str, str] | None = None)
 
 
 class ProductionStaticfilesSettingsTest(TestCase):
-    """Verify production staticfiles use WhiteNoise and build-time collectstatic."""
+    """Verify production staticfiles use WhiteNoise and runtime collectstatic."""
 
     def test_staticfiles_uses_whitenoise_when_s3_configured(self):
         """Use WhiteNoise for staticfiles while keeping S3Boto3Storage for media."""
@@ -140,7 +140,7 @@ class ProductionStaticfilesSettingsTest(TestCase):
                         },
                     },
                 ):
-                    call_command("collectstatic", "--noinput", "--clear", verbosity=0)
+                    call_command("collectstatic", "--noinput", verbosity=0)
                     manifest_path = Path(tmpdir) / "staticfiles.json"
                     assert manifest_path.exists()
                     manifest = json.loads(manifest_path.read_text())
