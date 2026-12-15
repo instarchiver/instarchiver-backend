@@ -86,12 +86,6 @@ services:
     ports:
       - 100.110.0.96:64000:80
 
-  collectstatic:
-    <<: *django
-    restart: "no"
-    profiles: ["cli"]
-    command: python manage.py collectstatic --noinput
-
   awscli:
     image: ghcr.io/instarchiver/instarchiver-backend/awscli:latest
     env_file:
