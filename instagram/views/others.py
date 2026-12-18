@@ -34,7 +34,7 @@ class ProcessInstagramDataView(CreateAPIView):
                 "updated_at",
             ).get_or_create(
                 username=username,
-                defaults={"username": username},
+                defaults={"username": username, "added_by": request.user},
             )
 
             _, story_created = Story.objects.only("story_id").get_or_create(

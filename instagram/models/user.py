@@ -8,6 +8,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 
 import requests
+from django.conf import settings
 from django.db import DatabaseError
 from django.db import IntegrityError
 from django.db import models
@@ -432,6 +433,16 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
     allow_auto_update_stories = models.BooleanField(default=False)
     allow_auto_update_profile = models.BooleanField(default=False)
 
+    added_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="added_instagram_users",
+        editable=False,
+        help_text="The user who first added this account. Set only on creation.",
+    )
+
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -539,11 +550,13 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
             transaction.on_commit(self.update_posts_from_api_async)
 
     @classmethod
-    def get_or_create_from_raw(cls, raw_data):
+    def get_or_create_from_raw(cls, raw_data, added_by=None):
         """Return an existing user or create one from validated raw post data.
 
         Args:
             raw_data (dict): Validated raw post payload from CreatePostSerializer.
+            added_by: Django user stored as the owner of a new row, or None. It is
+                never changed on an existing row.
 
         Returns:
             tuple: (User, created) where created is True when a new row was saved.
@@ -557,9 +570,10 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
 
         existing = cls.objects.filter(lookup).order_by("created_at").first()
         if existing is not None:
-            return existing, False
+            return cls._sync_is_private(existing, owner), False
 
         user = cls(
+            added_by=added_by,
             instagram_id=instagram_id,
             username=username,
             full_name=owner.get("fullName") or "",
@@ -575,6 +589,30 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
         except IntegrityError:
             existing = cls.objects.filter(lookup).order_by("created_at").first()
             if existing is not None:
-                return existing, False
+                return cls._sync_is_private(existing, owner), False
             raise
         return user, True
+
+    @staticmethod
+    def _sync_is_private(user, owner):
+        """Copy isPrivate from the payload onto an existing row when it is present."""
+        value = owner.get("isPrivate")
+        if isinstance(value, bool) and user.is_private != value:
+            user.is_private = value
+            user._history_user = None  # type: ignore[attr-defined]  # noqa: SLF001
+            user.save(update_fields=["is_private", "updated_at"])
+        return user
+
+    def can_view_private_content(self, viewer):
+        """Return True when viewer may see media of this account.
+
+        Public accounts are open to everyone. Private ones are open to staff and
+        to the user who added the account. A NULL owner means staff only.
+        """
+        if not self.is_private:
+            return True
+        if viewer is None or not getattr(viewer, "is_authenticated", False):
+            return False
+        return bool(viewer.is_staff) or (
+            self.added_by_id is not None and viewer.pk == self.added_by_id
+        )

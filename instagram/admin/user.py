@@ -46,6 +46,7 @@ class InstagramUserAdmin(SimpleHistoryAdmin, ModelAdmin):
     search_fields = ["username", "full_name", "instagram_id"]
     readonly_fields = [
         "uuid",
+        "added_by",
         "instagram_id",
         "full_name",
         "biography",
@@ -82,6 +83,7 @@ class InstagramUserAdmin(SimpleHistoryAdmin, ModelAdmin):
             {
                 "fields": (
                     "uuid",
+                    "added_by",
                     "created_at",
                     "updated_at",
                     "api_updated_at",

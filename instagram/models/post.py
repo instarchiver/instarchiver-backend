@@ -394,7 +394,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
         }
 
     @classmethod
-    def archive_from_url(cls, url: str) -> tuple["Post", bool]:
+    def archive_from_url(cls, url: str, added_by=None) -> tuple["Post", bool]:
         """Fetch an Instagram post via SaveAPI and save it cleanly."""
         from instagram.tasks.user import auto_update_user_profile  # noqa: PLC0415
 
@@ -439,7 +439,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
                 .first()
             )
             if instagram_user is None:
-                instagram_user = User(username=username)
+                instagram_user = User(username=username, added_by=added_by)
                 # Keep stub creation out of the caller's daily add-user quota.
                 instagram_user._history_user = None  # type: ignore[attr-defined]  # noqa: SLF001
                 instagram_user.save()
@@ -461,7 +461,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
         return post, created
 
     @classmethod
-    def archive_from_instagram_raw(cls, raw_data):
+    def archive_from_instagram_raw(cls, raw_data, added_by=None):
         """Save an Instagram post (image, video, or carousel), owner, and media.
 
         Args:
@@ -512,7 +512,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
             defaults["post_created_at"] = post_created_at
 
         with transaction.atomic():
-            owner, _ = User.get_or_create_from_raw(raw_data)
+            owner, _ = User.get_or_create_from_raw(raw_data, added_by=added_by)
             defaults["user"] = owner
             post, created = cls.objects.get_or_create(id=post_id, defaults=defaults)
             if created:

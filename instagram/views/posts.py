@@ -33,6 +33,7 @@ from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
 from instagram.views.mixins import CachedListMixin
+from instagram.views.mixins import viewer_cache_segment
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +139,9 @@ class PostDetailView(RetrieveAPIView):
         """Retrieve post detail with 30-second caching."""
         post_id = kwargs.get(self.lookup_field)
         cache_key = f"post_detail_{post_id}"
+        segment = viewer_cache_segment(request)
+        if segment != "anon":
+            cache_key = f"{cache_key}_{segment}"
 
         # Try to get cached response
         cached_response = cache.get(cache_key)

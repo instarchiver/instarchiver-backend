@@ -84,7 +84,7 @@ class Story(InstagramModerationMixin, ViewCountMixin):
         return f"{self.user.username} - {self.story_id}"
 
     @classmethod
-    def archive_from_instagram_raw(cls, raw_data):
+    def archive_from_instagram_raw(cls, raw_data, added_by=None):
         """Save a story and its owner from a raw extension payload.
 
         The story id is the SHA-1 of the media URL path, the same as stories
@@ -115,7 +115,7 @@ class Story(InstagramModerationMixin, ViewCountMixin):
             "raw_api_data": strip_nul_bytes(raw_data),
         }
         with transaction.atomic():
-            owner, _ = User.get_or_create_from_raw(raw_data)
+            owner, _ = User.get_or_create_from_raw(raw_data, added_by=added_by)
             defaults["user"] = owner
             return cls.objects.get_or_create(story_id=story_id, defaults=defaults)
 

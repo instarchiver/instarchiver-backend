@@ -5,6 +5,23 @@ from django.core.cache import cache
 from rest_framework.response import Response
 
 
+def viewer_cache_segment(request):
+    """Return the cache key segment for the viewer of a gated response.
+
+    Anonymous users and users who own no private account see the same data, so
+    they share "anon". Staff see everything and owners see their own private
+    accounts, so each owner gets a separate key.
+    """
+    user = request.user
+    if not user.is_authenticated:
+        return "anon"
+    if user.is_staff:
+        return "staff"
+    if user.added_instagram_users.filter(is_private=True).exists():
+        return f"owner:{user.pk}"
+    return "anon"
+
+
 class CachedListMixin:
     """Cache list responses per scheme, host and query params.
 
@@ -18,7 +35,9 @@ class CachedListMixin:
 
     def get_cache_key(self, request):
         params = sorted(dict(request.query_params).items())
-        key_source = json.dumps([request.build_absolute_uri("/"), params])
+        key_source = json.dumps(
+            [request.build_absolute_uri("/"), params, viewer_cache_segment(request)],
+        )
         md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
         return f"{self.cache_prefix}_{md5_hash}"
 
