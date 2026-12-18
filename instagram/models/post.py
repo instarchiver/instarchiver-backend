@@ -31,6 +31,7 @@ from instagram.models.mixins import ViewCountMixin
 from instagram.models.story import Story
 from instagram.models.story import is_video_filename
 from instagram.models.user import User
+from instagram.models.user import annotate_owner
 from instagram.utils import build_raw_post_media_fields
 from instagram.utils import download_file_from_url
 from instagram.utils import extract_video_frame
@@ -275,7 +276,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
     @classmethod
     def detail_queryset(cls):
         """Return a Post queryset annotated and prefetched for post serializers."""
-        annotated_users = User.objects.annotate(
+        annotated_users = annotate_owner(User.objects.all()).annotate(
             has_stories=Exists(Story.objects.filter(user=OuterRef("pk"))),
             has_history=Exists(
                 User.history.model.objects.filter(uuid=OuterRef("pk")),
@@ -394,7 +395,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
         }
 
     @classmethod
-    def archive_from_url(cls, url: str) -> tuple["Post", bool]:
+    def archive_from_url(cls, url: str, archived_by=None) -> tuple["Post", bool]:
         """Fetch an Instagram post via SaveAPI and save it cleanly."""
         from instagram.tasks.user import auto_update_user_profile  # noqa: PLC0415
 
@@ -440,8 +441,10 @@ class Post(InstagramModerationMixin, ViewCountMixin):
             )
             if instagram_user is None:
                 instagram_user = User(username=username)
-                # Keep stub creation out of the caller's daily add-user quota.
-                instagram_user._history_user = None  # type: ignore[attr-defined]  # noqa: SLF001
+                # The archiving user becomes the account owner (first history row).
+                # The "archive" reason keeps it out of the daily add-user quota.
+                instagram_user._history_user = archived_by  # type: ignore[attr-defined]  # noqa: SLF001
+                instagram_user._change_reason = "archive"  # noqa: SLF001
                 instagram_user.save()
                 transaction.on_commit(
                     partial(
@@ -461,7 +464,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
         return post, created
 
     @classmethod
-    def archive_from_instagram_raw(cls, raw_data):
+    def archive_from_instagram_raw(cls, raw_data, archived_by=None):
         """Save an Instagram post (image, video, or carousel), owner, and media.
 
         Args:
@@ -512,7 +515,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
             defaults["post_created_at"] = post_created_at
 
         with transaction.atomic():
-            owner, _ = User.get_or_create_from_raw(raw_data)
+            owner, _ = User.get_or_create_from_raw(raw_data, archived_by=archived_by)
             defaults["user"] = owner
             post, created = cls.objects.get_or_create(id=post_id, defaults=defaults)
             if created:
