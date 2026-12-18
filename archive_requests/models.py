@@ -183,9 +183,9 @@ class PostArchiveRequest(ArchiveRequest):
         """
         raw = data.get("raw")
         if raw is not None:
-            post, created = Post.archive_from_instagram_raw(raw, added_by=self.user)
+            post, created = Post.archive_from_instagram_raw(raw, archived_by=self.user)
         else:
-            post, created = Post.archive_from_url(data["url"], added_by=self.user)
+            post, created = Post.archive_from_url(data["url"], archived_by=self.user)
 
         self.post = post
         self.created = created
@@ -232,7 +232,7 @@ class StoryArchiveRequest(ArchiveRequest):
         """
         story, created = Story.archive_from_instagram_raw(
             data["raw"],
-            added_by=self.user,
+            archived_by=self.user,
         )
         self.story = story
         self.created = created

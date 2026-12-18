@@ -4,6 +4,8 @@ import json
 from django.core.cache import cache
 from rest_framework.response import Response
 
+from instagram.models import User as InstagramUser
+
 
 def viewer_cache_segment(request):
     """Return the cache key segment for the viewer of a gated response.
@@ -17,7 +19,12 @@ def viewer_cache_segment(request):
         return "anon"
     if user.is_staff:
         return "staff"
-    if user.added_instagram_users.filter(is_private=True).exists():
+    owns_private = InstagramUser.history.model.objects.filter(
+        history_user=user,
+        history_type="+",
+        uuid__in=InstagramUser.objects.filter(is_private=True).values("uuid"),
+    ).exists()
+    if owns_private:
         return f"owner:{user.pk}"
     return "anon"
 

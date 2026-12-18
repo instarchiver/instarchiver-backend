@@ -33,13 +33,16 @@ class PrivateContentBase(TestCase):
             password="x",  # noqa: S106
             is_staff=True,
         )
-        self.private = InstagramUserFactory(
-            is_private=True,
-            added_by=self.owner,
-        )
-        self.public = InstagramUserFactory(is_private=False, added_by=self.owner)
-        self.orphan = InstagramUserFactory(is_private=True, added_by=None)
+        self.private = self.make_account(is_private=True, owner=self.owner)
+        self.public = self.make_account(is_private=False, owner=self.owner)
+        self.orphan = self.make_account(is_private=True, owner=None)
         self.client = APIClient()
+
+    def make_account(self, owner, **kwargs):
+        """Create an account whose first history row belongs to owner."""
+        account = InstagramUserFactory(**kwargs)
+        account.history.filter(history_type="+").update(history_user=owner)
+        return account
 
     def get(self, url, user=None, **params):
         client = APIClient()

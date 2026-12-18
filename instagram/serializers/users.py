@@ -18,12 +18,7 @@ class InstagramUserCreateSerializer(serializers.Serializer):
 
     def create(self, validated_data):
         username = validated_data["username"]
-        request = self.context.get("request")
-        added_by = request.user if request and request.user.is_authenticated else None
-        instagram_user = InstagramUser.objects.create(
-            username=username,
-            added_by=added_by,
-        )
+        instagram_user = InstagramUser.objects.create(username=username)
         instagram_user.update_profile_from_api()
         return instagram_user
 
