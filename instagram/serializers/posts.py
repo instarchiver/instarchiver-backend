@@ -9,6 +9,7 @@ from instagram.constants import RESERVED_INSTAGRAM_SEGMENTS
 from instagram.constants import SUPPORTED_RAW_MEDIA_TYPES
 from instagram.models import Post
 from instagram.models import PostMedia
+from instagram.serializers.mixins import PrivateContentMixin
 from instagram.serializers.users import InstagramUserDetailSerializer
 from instagram.serializers.users import InstagramUserListSerializer
 from instagram.utils import normalize_instagram_post_url
@@ -343,7 +344,10 @@ class PostMediaSerializer(serializers.ModelSerializer):
         ]
 
 
-class PostListSerializer(serializers.ModelSerializer):
+class PostListSerializer(PrivateContentMixin, serializers.ModelSerializer):
+    locked_fields = ("thumbnail", "thumbnail_url")
+    locked_nested = "media"
+
     user = InstagramUserListSerializer(read_only=True)
     media_count = serializers.SerializerMethodField()
     media = PostMediaSerializer(source="postmedia_set", many=True, read_only=True)
@@ -373,7 +377,10 @@ class PostListSerializer(serializers.ModelSerializer):
         return len(obj.postmedia_set.all())
 
 
-class PostDetailSerializer(serializers.ModelSerializer):
+class PostDetailSerializer(PrivateContentMixin, serializers.ModelSerializer):
+    locked_fields = ("thumbnail", "thumbnail_url")
+    locked_nested = "media"
+
     user = InstagramUserDetailSerializer(read_only=True)
     media = PostMediaSerializer(source="postmedia_set", many=True, read_only=True)
 

@@ -70,11 +70,16 @@ class InstagramUserListCreateView(ListCreateAPIView):
         # Count Instagram users created by this user in the last 24 hours
         # Only count creation events for users that still exist (not deleted)
         # Get UUIDs of users created in the last 24 hours
-        created_user_uuids = InstagramUser.history.filter(
-            Q(history_user=request.user)
-            & Q(history_date__gte=time_threshold)
-            & Q(history_type="+"),  # "+" indicates creation
-        ).values_list("uuid", flat=True)
+        # Accounts created by archiving are not counted.
+        created_user_uuids = (
+            InstagramUser.history.filter(
+                Q(history_user=request.user)
+                & Q(history_date__gte=time_threshold)
+                & Q(history_type="+"),  # "+" indicates creation
+            )
+            .exclude(history_change_reason="archive")
+            .values_list("uuid", flat=True)
+        )
 
         # Filter to only include UUIDs that still exist in the current table
         recent_creations = InstagramUser.objects.filter(
