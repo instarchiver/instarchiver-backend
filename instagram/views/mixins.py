@@ -2,15 +2,33 @@ import hashlib
 import json
 
 from django.core.cache import cache
+from rest_framework import status
 from rest_framework.response import Response
 
 
+def build_cache_key(prefix: str, request) -> str:
+    """Build a cache key scoped by scheme, host, path, and sorted query params.
+
+    Args:
+        prefix: Short key prefix naming the endpoint.
+        request: Incoming DRF request.
+
+    Returns:
+        Cache key string safe against host-header and path collisions.
+    """
+    params = sorted(dict(request.query_params).items())
+    key_source = json.dumps([request.build_absolute_uri(request.path), params])
+    md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
+    return f"{prefix}_{md5_hash}"
+
+
 class CachedListMixin:
-    """Cache list responses per scheme, host and query params.
+    """Cache 200 list responses per scheme, host, and query params.
 
     Pagination links are built from the request host, so the host is part of
     the key. Otherwise a request with a forged Host or X-Forwarded-Host header
-    could store links to another domain for every visitor.
+    could store links to another domain for every visitor. Views with path
+    parameters should override get_cache_key to call build_cache_key.
     """
 
     cache_prefix: str
@@ -29,5 +47,6 @@ class CachedListMixin:
             return Response(cached_response)
 
         response = super().list(request, *args, **kwargs)
-        cache.set(cache_key, response.data, self.cache_ttl)
+        if response.status_code == status.HTTP_200_OK:
+            cache.set(cache_key, response.data, self.cache_ttl)
         return response

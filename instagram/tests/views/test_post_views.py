@@ -12,12 +12,18 @@ from pgvector.django import HalfVectorField
 from pgvector.django import HnswIndex
 from pgvector.django import L2Distance
 from rest_framework import status
+from rest_framework.request import Request
+from rest_framework.response import Response
 from rest_framework.test import APIClient
+from rest_framework.test import APIRequestFactory
 
 from instagram.models import Post
+from instagram.serializers.posts import PostListSerializer
 from instagram.tests.factories import InstagramUserFactory
 from instagram.tests.factories import PostFactory
 from instagram.tests.factories import PostMediaFactory
+from instagram.views.mixins import CachedListMixin
+from instagram.views.mixins import build_cache_key
 
 
 class PostListViewTest(TestCase):
@@ -83,20 +89,21 @@ class PostListViewTest(TestCase):
         assert len(response.data["results"]) <= max_page_size
 
     def test_list_posts_ordering_default(self):
-        """Test default ordering by created_at descending."""
-        PostFactory.create_batch(5)
+        """Test default ordering by post_created_at descending."""
+        posts = [PostFactory() for _ in range(5)]
 
         response = self.client.get(self.url)
 
         assert response.status_code == status.HTTP_200_OK
         results = response.data["results"]
 
-        # Most recent post should be first
-        created_at_values = [post["created_at"] for post in results]
-        assert created_at_values == sorted(created_at_values, reverse=True)
+        expected_ids = [
+            p.id for p in sorted(posts, key=lambda p: p.post_created_at, reverse=True)
+        ]
+        assert [post["id"] for post in results] == expected_ids
 
     def test_response_structure(self):
-        """Test that the response contains expected fields."""
+        """Test that the response contains expected lean fields."""
         PostFactory()
 
         response = self.client.get(self.url)
@@ -106,44 +113,22 @@ class PostListViewTest(TestCase):
         assert len(results) > 0
 
         first_post = results[0]
-        expected_fields = [
+        expected_fields = {
             "id",
             "variant",
-            "thumbnail_url",
             "thumbnail",
             "blur_data_url",
-            "media_count",
-            "is_flagged",
-            "created_at",
+            "width",
+            "height",
+            "caption",
             "updated_at",
+            "media",
             "user",
-        ]
-
-        for field in expected_fields:
-            assert field in first_post, f"Field '{field}' missing from response"
-
-    def test_is_flagged_false_by_default(self):
-        """Test that is_flagged defaults to False for new posts."""
-        PostFactory(is_flagged=False)
-
-        response = self.client.get(self.url)
-
-        assert response.status_code == status.HTTP_200_OK
-        first_post = response.data["results"][0]
-        assert first_post["is_flagged"] is False
-
-    def test_is_flagged_true_for_flagged_post(self):
-        """Test that is_flagged is True for flagged posts."""
-        PostFactory(is_flagged=True)
-
-        response = self.client.get(self.url)
-
-        assert response.status_code == status.HTTP_200_OK
-        first_post = response.data["results"][0]
-        assert first_post["is_flagged"] is True
+        }
+        assert set(first_post.keys()) == expected_fields
 
     def test_nested_user_structure(self):
-        """Test that nested user object contains expected fields."""
+        """Test that nested user object contains only username."""
         user = InstagramUserFactory(username="testuser")
         PostFactory(user=user)
 
@@ -154,63 +139,87 @@ class PostListViewTest(TestCase):
         assert len(results) > 0
 
         first_post = results[0]
-        user_data = first_post["user"]
+        assert set(first_post["user"].keys()) == {"username"}
 
-        expected_user_fields = [
-            "uuid",
-            "instagram_id",
-            "username",
-            "full_name",
-            "profile_picture",
-            "biography",
-            "is_private",
-            "is_verified",
-            "media_count",
-            "follower_count",
-            "following_count",
-            "allow_auto_update_stories",
-            "allow_auto_update_profile",
-            "created_at",
-            "updated_at",
-            "api_updated_at",
-            "has_stories",
-            "has_history",
-        ]
+    def test_list_query_omits_heavy_columns_and_postmedia_prefetch(self):
+        """Post list skips raw_api_data, moderation_result, embedding, and prefetch."""
+        user = InstagramUserFactory(raw_api_data={"big": "data"})
+        post = PostFactory(
+            user=user,
+            raw_data={"big": "post"},
+            moderation_result={"flagged": False},
+            embedding=[0.1] * 1536,
+        )
+        PostMediaFactory(post=post, media="posts/test.mp4")
 
-        for field in expected_user_fields:
-            assert field in user_data, f"Field '{field}' missing from user data"
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(self.url)
 
-    def test_user_has_stories_annotation(self):
-        """Test that user's has_stories annotation is correct."""
-        user = InstagramUserFactory(username="postuser")
-        PostFactory(user=user)
+        assert response.status_code == status.HTTP_200_OK
+        assert len(ctx.captured_queries) == 1
+        sql = ctx.captured_queries[0]["sql"]
+        for col in (
+            '"raw_data"',
+            '"raw_api_data"',
+            '"moderation_result"',
+            '"embedding"',
+        ):
+            assert col not in sql
+        assert 'AS "first_media"' in sql
+        assert 'FROM "instagram_postmedia"' not in " ".join(
+            q["sql"] for q in ctx.captured_queries[1:]
+        )
+
+    def test_first_media_empty_null_and_present(self):
+        """first_media returns [] for no rows or empty media, and a URL when set."""
+        no_media_post = PostFactory()
+        empty_media_post = PostFactory()
+        PostMediaFactory(post=empty_media_post, media="")
+        with_media_post = PostFactory()
+        PostMediaFactory(post=with_media_post, media="posts/first.mp4")
+        PostMediaFactory(post=with_media_post, media="posts/second.mp4")
 
         response = self.client.get(self.url)
 
         assert response.status_code == status.HTTP_200_OK
-        results = response.data["results"]
-        assert len(results) > 0
+        by_id = {p["id"]: p for p in response.data["results"]}
+        assert by_id[no_media_post.id]["media"] == []
+        assert by_id[empty_media_post.id]["media"] == []
+        media = by_id[with_media_post.id]["media"]
+        assert len(media) == 1
+        assert media[0]["media"].endswith("posts/first.mp4")
 
-        first_post = results[0]
-        # User has no stories, so has_stories should be False
-        assert first_post["user"]["has_stories"] is False
+    def test_post_list_serializer_without_request_context(self):
+        """PostListSerializer returns storage URL directly when no request is passed."""
+        post = PostFactory()
+        PostMediaFactory(post=post, media="posts/first.mp4")
+        annotated = Post.list_queryset().get(pk=post.pk)
 
-    def test_user_has_history_annotation(self):
-        """Test that user's has_history annotation is correct."""
-        user = InstagramUserFactory(username="historyuser", full_name="Original Name")
-        user.full_name = "Updated Name"
-        user.save()
+        data = PostListSerializer(annotated).data
 
-        PostFactory(user=user)
+        assert len(data["media"]) == 1
+        assert data["media"][0]["media"].endswith("posts/first.mp4")
 
-        response = self.client.get(self.url)
+    def test_cached_list_mixin_skips_caching_non_200_response(self):
+        """CachedListMixin does not cache responses whose status is not 200."""
 
-        assert response.status_code == status.HTTP_200_OK
-        results = response.data["results"]
-        assert len(results) > 0
+        class _BaseList:
+            def list(self, request, *args, **kwargs):
+                return Response(
+                    {"detail": "unavailable"},
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
 
-        first_post = results[0]
-        assert first_post["user"]["has_history"] is True
+        class _CachedView(CachedListMixin, _BaseList):
+            cache_prefix = "test_non_200"
+
+        request = Request(APIRequestFactory().get(self.url))
+        cache_key = build_cache_key("test_non_200", request)
+
+        response = _CachedView().list(request)
+
+        assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+        assert cache.get(cache_key) is None
 
     def test_empty_list(self):
         """Test response when no posts exist."""
@@ -282,7 +291,6 @@ class PostListViewTest(TestCase):
         # All posts should have the same user
         for post in results:
             assert post["user"]["username"] == "multiuser"
-            assert post["user"]["uuid"] == str(user.uuid)
 
     def test_search_by_username(self):
         """Test searching posts by user's username."""
@@ -321,8 +329,8 @@ class PostListViewTest(TestCase):
         assert len(results) == 4  # noqa: PLR2004
 
         # All results should be from users with "Smith" in full_name
-        full_names = {post["user"]["full_name"] for post in results}
-        assert full_names == {"John Smith", "Jane Smith"}
+        usernames = {post["user"]["username"] for post in results}
+        assert usernames == {"user1", "user2"}
 
     def test_search_by_biography(self):
         """Test searching posts by user's biography."""
@@ -429,7 +437,6 @@ class PostListViewTest(TestCase):
 
         # All results should be from user1
         for post in results:
-            assert post["user"]["uuid"] == str(user1.uuid)
             assert post["user"]["username"] == "user1"
 
     def test_filter_by_user_no_posts(self):
@@ -508,7 +515,7 @@ class PostListViewTest(TestCase):
 
         # All results should be from user1 and match "doe"
         for post in results:
-            assert post["user"]["uuid"] == str(user1.uuid)
+            assert post["user"]["username"] == "johndoe"
             assert "doe" in post["user"]["username"].lower()
 
     def test_search_with_pagination(self):
@@ -536,47 +543,17 @@ class PostListViewTest(TestCase):
         assert len(response.data["results"]) == 10  # noqa: PLR2004
         assert response.data["next"] is not None
 
-    def test_media_count_annotation(self):
-        """Test that media_count annotation is correct."""
-        user = InstagramUserFactory(username="mediauser")
-        post = PostFactory(user=user)
-        PostMediaFactory.create_batch(3, post=post)
-
-        response = self.client.get(self.url)
-
-        assert response.status_code == status.HTTP_200_OK
-        results = response.data["results"]
-        assert len(results) > 0
-
-        first_post = results[0]
-        assert first_post["media_count"] == 3  # noqa: PLR2004
-
-    def test_media_count_zero(self):
-        """Test that media_count is 0 for posts without media."""
-        user = InstagramUserFactory(username="nomediauser")
-        PostFactory(user=user)
-
-        response = self.client.get(self.url)
-
-        assert response.status_code == status.HTTP_200_OK
-        results = response.data["results"]
-        assert len(results) > 0
-
-        first_post = results[0]
-        assert first_post["media_count"] == 0
-
     def test_ordering_by_created_at_asc(self):
         """Test ordering posts by created_at ascending."""
-        PostFactory.create_batch(5)
+        posts = [PostFactory() for _ in range(5)]
 
         response = self.client.get(self.url, {"ordering": "created_at"})
 
         assert response.status_code == status.HTTP_200_OK
         results = response.data["results"]
 
-        # Oldest post should be first
-        created_at_values = [post["created_at"] for post in results]
-        assert created_at_values == sorted(created_at_values)
+        expected_ids = [p.id for p in sorted(posts, key=lambda p: p.created_at)]
+        assert [post["id"] for post in results] == expected_ids
 
     def test_ordering_by_updated_at_desc(self):
         """Test ordering posts by updated_at descending."""
@@ -631,52 +608,41 @@ class PostDetailViewTest(TestCase):
         assert response.status_code == status.HTTP_200_OK
 
     def test_response_structure(self):
-        """Test that the response contains expected fields."""
+        """Test that the response contains expected lean fields."""
         post = PostFactory()
 
         url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(url)
 
         assert response.status_code == status.HTTP_200_OK
 
-        expected_fields = [
+        expected_fields = {
             "id",
             "variant",
-            "thumbnail_url",
             "thumbnail",
             "blur_data_url",
-            "media",
-            "is_flagged",
+            "caption",
+            "post_created_at",
             "created_at",
             "updated_at",
+            "media",
             "user",
-        ]
+        }
+        assert set(response.data.keys()) == expected_fields
 
-        for field in expected_fields:
-            assert field in response.data, f"Field '{field}' missing from response"
-
-    def test_is_flagged_false_by_default(self):
-        """Test that is_flagged defaults to False for new posts."""
-        post = PostFactory(is_flagged=False)
-
-        url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
-
-        assert response.status_code == status.HTTP_200_OK
-        assert response.data["is_flagged"] is False
-
-    def test_is_flagged_true_for_flagged_post(self):
-        """Test that is_flagged is True for flagged posts."""
-        post = PostFactory(is_flagged=True)
-
-        url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
-
-        assert response.status_code == status.HTTP_200_OK
-        assert response.data["is_flagged"] is True
+        for query in ctx.captured_queries:
+            sql = query["sql"]
+            for col in (
+                '"raw_data"',
+                '"raw_api_data"',
+                '"moderation_result"',
+                '"embedding"',
+            ):
+                assert col not in sql
 
     def test_nested_user_detail_structure(self):
-        """Test that nested user object contains detailed fields."""
+        """Test that nested user object contains compact fields."""
         user = InstagramUserFactory(username="detailuser")
         post = PostFactory(user=user)
 
@@ -685,73 +651,15 @@ class PostDetailViewTest(TestCase):
 
         assert response.status_code == status.HTTP_200_OK
         user_data = response.data["user"]
-
-        expected_user_fields = [
+        expected_user_fields = {
             "uuid",
-            "instagram_id",
             "username",
             "full_name",
             "profile_picture",
-            "biography",
-            "is_private",
             "is_verified",
-            "media_count",
-            "follower_count",
-            "following_count",
-            "allow_auto_update_stories",
-            "allow_auto_update_profile",
-            "auto_update_stories_limit_count",
-            "auto_update_profile_limit_count",
-            "created_at",
-            "updated_at",
-            "updated_at_from_api",
-            "has_stories",
-            "has_history",
-        ]
-
-        for field in expected_user_fields:
-            assert field in user_data, f"Field '{field}' missing from user data"
-
-    def test_user_has_stories_annotation(self):
-        """Test that user's has_stories annotation is correct."""
-        user = InstagramUserFactory(username="postuser")
-        post = PostFactory(user=user)
-
-        url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
-
-        assert response.status_code == status.HTTP_200_OK
-        # User has no stories, so has_stories should be False
-        assert response.data["user"]["has_stories"] is False
-
-    def test_user_has_history_annotation(self):
-        """Test that user's has_history annotation is correct."""
-        user = InstagramUserFactory(username="historyuser", full_name="Original Name")
-        user.full_name = "Updated Name"
-        user.save()
-
-        post = PostFactory(user=user)
-
-        url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
-
-        assert response.status_code == status.HTTP_200_OK
-        assert response.data["user"]["has_history"] is True
-
-    def test_user_without_history(self):
-        """Test that newly created user has has_history as True.
-
-        django-simple-history creates initial record on creation.
-        """
-        user = InstagramUserFactory(username="nohistoryuser")
-        post = PostFactory(user=user)
-
-        url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        response = self.client.get(url)
-
-        assert response.status_code == status.HTTP_200_OK
-        # has_history is True because django-simple-history creates a record on creation
-        assert response.data["user"]["has_history"] is True
+            "is_private",
+        }
+        assert set(user_data.keys()) == expected_user_fields
 
     def test_post_id_field_matches(self):
         """Test that post id in response matches the requested post."""
@@ -787,19 +695,10 @@ class PostDetailViewTest(TestCase):
         media_list = response.data["media"]
         assert len(media_list) == 3  # noqa: PLR2004
 
-        expected_media_fields = [
-            "id",
-            "thumbnail_url",
-            "media_url",
-            "thumbnail",
-            "media",
-            "created_at",
-            "updated_at",
-        ]
+        expected_media_fields = {"id", "media", "thumbnail", "blur_data_url"}
 
         for media in media_list:
-            for field in expected_media_fields:
-                assert field in media, f"Field '{field}' missing from media data"
+            assert set(media.keys()) == expected_media_fields
 
     def test_media_list_empty(self):
         """Test that media list is empty for posts without media."""
@@ -853,6 +752,10 @@ class PostDetailViewTest(TestCase):
         expected_media_ids = {media.id for media in media_items}
         assert returned_media_ids == expected_media_ids
 
+    def _cache_key(self, url: str) -> str:
+        request = Request(APIRequestFactory().get(url))
+        return build_cache_key("post_detail", request)
+
     def test_cache_hit_on_second_request(self):
         """Test that second request to same post uses cache."""
 
@@ -869,7 +772,7 @@ class PostDetailViewTest(TestCase):
         assert response1.status_code == status.HTTP_200_OK
 
         # Verify cache key exists
-        cache_key = f"post_detail_{post.id}"
+        cache_key = self._cache_key(url)
         cached_data = cache.get(cache_key)
         assert cached_data is not None
 
@@ -892,7 +795,7 @@ class PostDetailViewTest(TestCase):
         url = reverse("instagram:post_detail", kwargs={"id": post.id})
 
         # Verify cache doesn't exist before request
-        cache_key = f"post_detail_{post.id}"
+        cache_key = self._cache_key(url)
         assert cache.get(cache_key) is None
 
         # Make request
@@ -914,7 +817,7 @@ class PostDetailViewTest(TestCase):
         post = PostFactory(user=user)
 
         url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        cache_key = f"post_detail_{post.id}"
+        cache_key = self._cache_key(url)
 
         # First request - creates cache
         response1 = self.client.get(url)
@@ -957,8 +860,8 @@ class PostDetailViewTest(TestCase):
         assert response2.status_code == status.HTTP_200_OK
 
         # Verify both have separate cache keys
-        cache_key1 = f"post_detail_{post1.id}"
-        cache_key2 = f"post_detail_{post2.id}"
+        cache_key1 = self._cache_key(url1)
+        cache_key2 = self._cache_key(url2)
 
         cached1 = cache.get(cache_key1)
         cached2 = cache.get(cache_key2)
@@ -980,7 +883,7 @@ class PostDetailViewTest(TestCase):
         PostMediaFactory.create_batch(2, post=post)
 
         url = reverse("instagram:post_detail", kwargs={"id": post.id})
-        cache_key = f"post_detail_{post.id}"
+        cache_key = self._cache_key(url)
 
         # Make request to populate cache
         response = self.client.get(url)
@@ -1059,6 +962,7 @@ class PostSimilarViewTest(TestCase):
         if connection.vendor == "postgresql":
             with connection.cursor() as cursor:
                 cursor.execute("REINDEX INDEX post_emb_halfvec_hnsw_idx")
+        cache.clear()
         self.client = APIClient()
 
     def test_similar_posts_success(self):
@@ -1262,21 +1166,20 @@ class PostSimilarViewTest(TestCase):
         assert len(results) > 0
 
         first_post = results[0]
-        expected_fields = [
+        expected_fields = {
             "id",
             "variant",
-            "thumbnail_url",
             "thumbnail",
             "blur_data_url",
-            "media_count",
-            "is_flagged",
-            "created_at",
+            "width",
+            "height",
+            "caption",
             "updated_at",
+            "media",
             "user",
-        ]
-
-        for field in expected_fields:
-            assert field in first_post, f"Field '{field}' missing from response"
+        }
+        assert set(first_post.keys()) == expected_fields
+        assert set(first_post["user"].keys()) == {"username"}
 
     def test_similar_posts_unauthenticated_allowed(self):
         """Test unauthenticated access (IsAuthenticatedOrReadOnly)."""
