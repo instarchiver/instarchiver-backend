@@ -29,6 +29,7 @@ from instagram.constants import LIST_USER_DEFERRED
 from instagram.constants import STORY_FIELDS
 from instagram.models import Story
 from instagram.models import User as InstagramUser
+from instagram.models.user import annotate_owner
 from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
 from instagram.schemas import story_archive_schema
@@ -47,7 +48,7 @@ def _annotated_users():
     Returns:
         QuerySet: InstagramUser queryset for prefetching story.user
     """
-    return InstagramUser.objects.annotate(
+    return annotate_owner(InstagramUser.objects.all()).annotate(
         has_stories=Exists(Story.objects.filter(user=OuterRef("pk"))),
         has_history=Exists(
             InstagramUser.history.model.objects.filter(uuid=OuterRef("pk")),

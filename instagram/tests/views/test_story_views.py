@@ -479,7 +479,9 @@ class StoryListViewTest(TestCase):
 
     def _make_cache_key(self, params: dict) -> str:
         """Helper to replicate the cache key logic from CachedListMixin."""
-        key_source = json.dumps(["http://testserver/", sorted(params.items())])
+        key_source = json.dumps(
+            ["http://testserver/", sorted(params.items()), "anon"],
+        )
         md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
         return "story_list_" + md5_hash
 

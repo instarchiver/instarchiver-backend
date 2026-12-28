@@ -1,13 +1,14 @@
 from rest_framework import serializers
 
 from instagram.models import Story
+from instagram.serializers.mixins import PrivateContentMixin
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostArchiveRawOwnerSerializer
 from instagram.serializers.users import InstagramUserDetailSerializer
 from instagram.serializers.users import InstagramUserListSerializer
 
 
-class StoryListSerializer(serializers.ModelSerializer):
+class StoryListSerializer(PrivateContentMixin, serializers.ModelSerializer):
     user = InstagramUserListSerializer(read_only=True)
 
     class Meta:

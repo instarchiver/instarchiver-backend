@@ -219,10 +219,12 @@ class PostArchiveViewTest(TestCase):
         stub_user = InstagramUser.objects.get(username="alice.example")
         assert stub_user.original_profile_picture_url == ""
 
-        # Stub creation must not have a history_user so add-user quota stays intact.
+        # The archiving user is the owner; the "archive" reason keeps the add-user
+        # quota intact.
         initial_history = stub_user.history.order_by("history_date").first()
         assert initial_history is not None
-        assert initial_history.history_user is None
+        assert initial_history.history_user == self.django_user
+        assert initial_history.history_change_reason == "archive"
 
         mock_sync_profile.assert_called_once_with(
             str(stub_user.uuid),

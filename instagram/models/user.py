@@ -12,7 +12,9 @@ from django.db import DatabaseError
 from django.db import IntegrityError
 from django.db import models
 from django.db import transaction
+from django.db.models import OuterRef
 from django.db.models import Q
+from django.db.models import Subquery
 from django.utils import timezone
 from simple_history.models import HistoricalRecords
 
@@ -29,6 +31,20 @@ from instagram.models.mixins import ViewCountMixin
 from instagram.utils import strip_nul_bytes
 
 logger = logging.getLogger(__name__)
+
+
+def annotate_owner(queryset):
+    """Annotate a User queryset with owner_id.
+
+    The owner is the history user of the earliest creation history row. It is
+    None when that row has no history user.
+    """
+    first_creation = (
+        User.history.model.objects.filter(uuid=OuterRef("pk"), history_type="+")
+        .order_by("history_date", "history_id")
+        .values("history_user_id")[:1]
+    )
+    return queryset.annotate(owner_id=Subquery(first_creation))
 
 
 class GetUserPostMixIn:
@@ -539,11 +555,13 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
             transaction.on_commit(self.update_posts_from_api_async)
 
     @classmethod
-    def get_or_create_from_raw(cls, raw_data):
+    def get_or_create_from_raw(cls, raw_data, archived_by=None):
         """Return an existing user or create one from validated raw post data.
 
         Args:
             raw_data (dict): Validated raw post payload from CreatePostSerializer.
+            archived_by: Django user recorded as the history user of the creation
+                row, which makes it the account owner. May be None.
 
         Returns:
             tuple: (User, created) where created is True when a new row was saved.
@@ -557,7 +575,7 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
 
         existing = cls.objects.filter(lookup).order_by("created_at").first()
         if existing is not None:
-            return existing, False
+            return cls._sync_is_private(existing, owner), False
 
         user = cls(
             instagram_id=instagram_id,
@@ -567,14 +585,50 @@ class User(GetUserPostMixIn, GetUserStoryMixIn, ViewCountMixin):
             is_verified=bool(owner.get("isVerified")),
             original_profile_picture_url=owner.get("profilePicUrl") or "",
         )
-        # Keep raw-created owners out of the caller's daily add-user quota.
-        user._history_user = None  # type: ignore[attr-defined]
+        # The archiving user becomes the account owner (first history row).
+        # The "archive" reason keeps it out of the daily add-user quota.
+        user._history_user = archived_by  # type: ignore[attr-defined]
+        user._change_reason = "archive"
         try:
             with transaction.atomic():
                 user.save()
         except IntegrityError:
             existing = cls.objects.filter(lookup).order_by("created_at").first()
             if existing is not None:
-                return existing, False
+                return cls._sync_is_private(existing, owner), False
             raise
         return user, True
+
+    @staticmethod
+    def _sync_is_private(user, owner):
+        """Copy isPrivate from the payload onto an existing row when it is present."""
+        value = owner.get("isPrivate")
+        if isinstance(value, bool) and user.is_private != value:
+            user.is_private = value
+            user._history_user = None  # type: ignore[attr-defined]  # noqa: SLF001
+            user.save(update_fields=["is_private", "updated_at"])
+        return user
+
+    def can_view_private_content(self, viewer):
+        """Return True when viewer may see media of this account.
+
+        Public accounts are open to everyone. Private ones are open to staff and
+        to the account owner: the history user of its first (creation) history row.
+        No owner means staff only.
+        """
+        if not self.is_private:
+            return True
+        if viewer is None or not getattr(viewer, "is_authenticated", False):
+            return False
+        if viewer.is_staff:
+            return True
+        # Use the annotated value when the queryset went through annotate_owner().
+        if "owner_id" in self.__dict__:
+            owner_id = self.__dict__["owner_id"]
+        else:
+            owner_id = (
+                annotate_owner(User.objects.filter(pk=self.pk))
+                .values_list("owner_id", flat=True)
+                .first()
+            )
+        return owner_id is not None and viewer.pk == owner_id

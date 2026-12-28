@@ -915,6 +915,7 @@ class TestUserFromRawPayload(TestCase):
         existing = InstagramUserFactory(
             instagram_id="59555261982",
             username="wo.ai.ni.media",
+            is_private=False,
         )
         with (
             patch.object(
