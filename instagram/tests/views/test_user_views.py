@@ -93,7 +93,8 @@ class InstagramUserListViewTest(TestCase):
 
     def test_list_users_ordering_by_username(self):
         """Test ordering by username."""
-        InstagramUserFactory.create_batch(5)
+        for username in ("charlie", "alice", "eve", "bob", "dave"):
+            InstagramUserFactory(username=username)
 
         response = self.client.get(self.url, {"ordering": "username"})
 
@@ -101,11 +102,12 @@ class InstagramUserListViewTest(TestCase):
         results = response.data["results"]
 
         usernames = [user["username"] for user in results]
-        assert usernames == sorted(usernames)
+        assert usernames == ["alice", "bob", "charlie", "dave", "eve"]
 
     def test_list_users_ordering_by_full_name_desc(self):
         """Test ordering by full_name descending."""
-        InstagramUserFactory.create_batch(5)
+        for name in ("Alice", "Charlie", "Bob", "Eve", "Dave"):
+            InstagramUserFactory(username=f"user_{name.lower()}", full_name=name)
 
         response = self.client.get(self.url, {"ordering": "-full_name"})
 
@@ -113,7 +115,7 @@ class InstagramUserListViewTest(TestCase):
         results = response.data["results"]
 
         full_names = [user["full_name"] for user in results]
-        assert full_names == sorted(full_names, reverse=True)
+        assert full_names == ["Eve", "Dave", "Charlie", "Bob", "Alice"]
 
     def test_search_by_username(self):
         """Test searching users by username."""

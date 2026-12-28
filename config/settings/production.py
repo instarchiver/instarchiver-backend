@@ -12,7 +12,6 @@ from core.utils.sentry import build_traces_sampler
 from .base import *  # noqa: F403
 from .base import DATABASES
 from .base import INSTALLED_APPS
-from .base import MIDDLEWARE
 from .base import REDIS_URL
 from .base import REST_FRAMEWORK
 from .base import SPECTACULAR_SETTINGS
@@ -129,26 +128,10 @@ STORAGES = {
             else "django.core.files.storage.FileSystemStorage"
         ),
     },
-    "staticfiles": (
-        {
-            "BACKEND": "storages.backends.s3boto3.S3ManifestStaticStorage",
-            "OPTIONS": {
-                "location": "static",
-            },
-        }
-        if AWS_S3_CONFIGURED
-        else {
-            "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
-        }
-    ),
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+    },
 }
-
-if AWS_S3_CONFIGURED:
-    # Static files are served directly from S3/R2, so Whitenoise's middleware
-    # never gets hit and is just dead weight in the request path.
-    MIDDLEWARE = [
-        m for m in MIDDLEWARE if m != "whitenoise.middleware.WhiteNoiseMiddleware"
-    ]
 
 # EMAIL
 # ------------------------------------------------------------------------------

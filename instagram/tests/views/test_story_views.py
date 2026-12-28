@@ -823,6 +823,10 @@ class StorySimilarViewTest(TestCase):
 
     def setUp(self):
         """Set up test client and common test data."""
+        # Rolled-back TestCase inserts stay in the HNSW graph and hurt recall.
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("REINDEX INDEX story_emb_halfvec_hnsw_idx")
         self.client = APIClient()
 
     def test_similar_stories_success(self):
@@ -1440,6 +1444,10 @@ class StoryQueryColumnsTest(TestCase):
     """Story endpoints should not load columns their serializers never read."""
 
     def setUp(self):
+        # Rolled-back TestCase inserts stay in the HNSW graph and hurt recall.
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("REINDEX INDEX story_emb_halfvec_hnsw_idx")
         cache.clear()
         self.client = APIClient()
         self.story = StoryFactory(

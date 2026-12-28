@@ -1055,6 +1055,10 @@ class PostSimilarViewTest(TestCase):
 
     def setUp(self):
         """Set up test client and common test data."""
+        # Rolled-back TestCase inserts stay in the HNSW graph and hurt recall.
+        if connection.vendor == "postgresql":
+            with connection.cursor() as cursor:
+                cursor.execute("REINDEX INDEX post_emb_halfvec_hnsw_idx")
         self.client = APIClient()
 
     def test_similar_posts_success(self):
