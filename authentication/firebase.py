@@ -1,4 +1,6 @@
+import hashlib
 import json
+import threading
 from typing import Any
 
 import firebase_admin
@@ -6,9 +8,11 @@ from django.core.exceptions import ImproperlyConfigured
 from firebase_admin import auth
 from firebase_admin import credentials
 
+_firebase_app_lock = threading.Lock()
 
-def _get_firebase_credentials():
-    """Get Firebase credentials from database settings."""
+
+def _load_firebase_credentials():
+    """Load Firebase credentials and a deterministic app name from database settings."""
     try:
         from settings.models import FirebaseAdminSetting  # noqa: PLC0415
     except ImportError as e:
@@ -21,34 +25,29 @@ def _get_firebase_credentials():
         msg = "Cannot access Firebase settings"
         raise ImproperlyConfigured(msg) from e
 
-    if firebase_settings.service_account_json:
+    raw_json = firebase_settings.service_account_json
+    if raw_json:
         try:
-            service_account_data = json.loads(firebase_settings.service_account_json)
-            return credentials.Certificate(service_account_data)
+            service_account_data = json.loads(raw_json)
+            cred = credentials.Certificate(service_account_data)
         except (json.JSONDecodeError, ValueError) as e:
             msg = "Invalid Firebase service account JSON content"
             raise ImproperlyConfigured(msg) from e
+        digest = hashlib.sha256(raw_json.encode()).hexdigest()[:16]
+        return cred, f"firebase-{digest}"
 
     msg = "Firebase service account JSON content not configured"
     raise ImproperlyConfigured(msg)
 
 
 def _get_firebase_app():
-    """Get Firebase app with real-time configuration from database."""
-    # Get credentials from database - will raise ImproperlyConfigured if not available
-    cred = _get_firebase_credentials()
-
-    # Try to get existing default app first
-    try:
-        app = firebase_admin.get_app()
-        # Delete existing app to reload with fresh configuration
-        firebase_admin.delete_app(app)
-    except ValueError:
-        # No existing app, proceed with creating new one
-        pass
-
-    # Initialize with fresh credentials from database
-    return firebase_admin.initialize_app(cred)
+    """Return a Firebase app matching the current database credentials."""
+    cred, app_name = _load_firebase_credentials()
+    with _firebase_app_lock:
+        try:
+            return firebase_admin.get_app(app_name)
+        except ValueError:
+            return firebase_admin.initialize_app(cred, name=app_name)
 
 
 def validate_token(token: str) -> dict[str, Any]:
