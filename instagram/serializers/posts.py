@@ -1,3 +1,5 @@
+from django.core.files.storage import default_storage
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from instagram.constants import INSTAGRAM_USERNAME_RE
@@ -9,8 +11,8 @@ from instagram.constants import RESERVED_INSTAGRAM_SEGMENTS
 from instagram.constants import SUPPORTED_RAW_MEDIA_TYPES
 from instagram.models import Post
 from instagram.models import PostMedia
-from instagram.serializers.users import InstagramUserDetailSerializer
-from instagram.serializers.users import InstagramUserListSerializer
+from instagram.serializers.users import InstagramUserCompactSerializer
+from instagram.serializers.users import InstagramUserPostListSerializer
 from instagram.utils import normalize_instagram_post_url
 
 
@@ -331,50 +333,52 @@ class PostMediaSerializer(serializers.ModelSerializer):
         model = PostMedia
         fields = [
             "id",
-            "thumbnail_url",
-            "blur_data_url",
-            "media_url",
-            "thumbnail",
             "media",
-            "width",
-            "height",
-            "created_at",
-            "updated_at",
+            "thumbnail",
+            "blur_data_url",
         ]
 
 
+class PostListMediaSerializer(serializers.Serializer):
+    """Schema serializer for the first media preview item in post lists."""
+
+    media = serializers.URLField(allow_null=True)
+
+
 class PostListSerializer(serializers.ModelSerializer):
-    user = InstagramUserListSerializer(read_only=True)
-    media_count = serializers.SerializerMethodField()
-    media = PostMediaSerializer(source="postmedia_set", many=True, read_only=True)
+    user = InstagramUserPostListSerializer(read_only=True)
+    media = serializers.SerializerMethodField()
 
     class Meta:
         model = Post
         fields = [
             "id",
             "variant",
-            "thumbnail_url",
             "thumbnail",
             "blur_data_url",
             "width",
             "height",
             "caption",
-            "media_count",
-            "is_flagged",
-            "post_created_at",
-            "created_at",
             "updated_at",
             "media",
             "user",
         ]
 
-    def get_media_count(self, obj):
-        """Return the number of media items, counted from the prefetched rows."""
-        return len(obj.postmedia_set.all())
+    @extend_schema_field(PostListMediaSerializer(many=True))
+    def get_media(self, obj):
+        """Return a single-item media list holding the first media URL, if any."""
+        first_media = getattr(obj, "first_media", None)
+        if not first_media:
+            return []
+        url = default_storage.url(first_media)
+        request = self.context.get("request")
+        if request is not None:
+            url = request.build_absolute_uri(url)
+        return [{"media": url}]
 
 
 class PostDetailSerializer(serializers.ModelSerializer):
-    user = InstagramUserDetailSerializer(read_only=True)
+    user = InstagramUserCompactSerializer(read_only=True)
     media = PostMediaSerializer(source="postmedia_set", many=True, read_only=True)
 
     class Meta:
@@ -382,13 +386,9 @@ class PostDetailSerializer(serializers.ModelSerializer):
         fields = [
             "id",
             "variant",
-            "thumbnail_url",
             "thumbnail",
             "blur_data_url",
             "caption",
-            "width",
-            "height",
-            "is_flagged",
             "post_created_at",
             "created_at",
             "updated_at",

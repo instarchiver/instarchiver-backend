@@ -23,6 +23,29 @@ class InstagramUserCreateSerializer(serializers.Serializer):
         return instagram_user
 
 
+class InstagramUserPostListSerializer(ModelSerializer):
+    """Minimal user fields nested in post list responses."""
+
+    class Meta:
+        model = InstagramUser
+        fields = ["username"]
+
+
+class InstagramUserCompactSerializer(ModelSerializer):
+    """Compact user fields nested in post detail responses."""
+
+    class Meta:
+        model = InstagramUser
+        fields = [
+            "uuid",
+            "username",
+            "full_name",
+            "profile_picture",
+            "is_verified",
+            "is_private",
+        ]
+
+
 class InstagramUserListSerializer(ModelSerializer):
     has_stories = serializers.BooleanField(read_only=True)
     has_history = serializers.BooleanField(read_only=True)
