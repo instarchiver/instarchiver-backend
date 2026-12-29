@@ -68,69 +68,78 @@ jobs:
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
+    permissions: {}
 
     steps:
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+          ping: ${{ secrets.SSH_HOST }}
+
       - name: Pull latest source
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          password: ${{ secrets.SSH_PASSWORD }}
           port: 22
           command_timeout: 1337m
-          script_stop: true
           script: |
+            set -e
             cd ${{ secrets.REPOSITORY_LOCATION }}
             git pull origin master --force
 
       - name: Pull latest images
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          password: ${{ secrets.SSH_PASSWORD }}
           port: 22
           command_timeout: 1337m
-          script_stop: true
           script: |
+            set -e
             cd ${{ secrets.REPOSITORY_LOCATION }}
             docker compose -f docker-compose.ghcr.yml pull
 
       - name: Start containers
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          password: ${{ secrets.SSH_PASSWORD }}
           port: 22
           command_timeout: 1337m
-          script_stop: true
           script: |
+            set -e
             cd ${{ secrets.REPOSITORY_LOCATION }}
             docker compose -f docker-compose.ghcr.yml up -d
 
       - name: Run migrations
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          password: ${{ secrets.SSH_PASSWORD }}
           port: 22
           command_timeout: 1337m
-          script_stop: true
           script: |
+            set -e
             cd ${{ secrets.REPOSITORY_LOCATION }}
             docker compose -f docker-compose.ghcr.yml run --rm django python manage.py migrate
 
       - name: Prune old images
-        uses: appleboy/ssh-action@master
+        uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
-          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          password: ${{ secrets.SSH_PASSWORD }}
           port: 22
           command_timeout: 1337m
-          script_stop: true
           script: |
+            set -e
             cd ${{ secrets.REPOSITORY_LOCATION }}
             docker image prune -a --force
