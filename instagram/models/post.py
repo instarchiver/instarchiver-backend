@@ -7,11 +7,11 @@ from django.contrib.postgres.indexes import OpClass
 from django.core.files.base import ContentFile
 from django.db import models
 from django.db import transaction
-from django.db.models import Exists
 from django.db.models import F
 from django.db.models import OuterRef
 from django.db.models import Prefetch
 from django.db.models import Q
+from django.db.models import Subquery
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pgvector.django import HalfVectorField
@@ -28,7 +28,6 @@ from core.utils.saveapi import fetch_post_detail
 from instagram.misc import get_post_media_upload_location
 from instagram.models.mixins import InstagramModerationMixin
 from instagram.models.mixins import ViewCountMixin
-from instagram.models.story import Story
 from instagram.models.story import is_video_filename
 from instagram.models.user import User
 from instagram.utils import build_raw_post_media_fields
@@ -112,6 +111,7 @@ class Post(InstagramModerationMixin, ViewCountMixin):
 
     class Meta:
         indexes = [
+            models.Index(fields=["created_at"], name="post_created_at_idx"),
             models.Index(fields=["post_created_at"], name="post_post_created_at_idx"),
             HnswIndex(
                 OpClass(
@@ -273,19 +273,65 @@ class Post(InstagramModerationMixin, ViewCountMixin):
         return len(items)
 
     @classmethod
-    def detail_queryset(cls):
-        """Return a Post queryset annotated and prefetched for post serializers."""
-        annotated_users = User.objects.annotate(
-            has_stories=Exists(Story.objects.filter(user=OuterRef("pk"))),
-            has_history=Exists(
-                User.history.model.objects.filter(uuid=OuterRef("pk")),
-            ),
+    def list_queryset(cls):
+        """Return a Post queryset with only list columns and first_media."""
+        first_media = Subquery(
+            PostMedia.objects.filter(post=OuterRef("pk"))
+            .order_by("id")
+            .values("media")[:1],
         )
-        # Rows are inserted in carousel order, so id keeps that order.
-        ordered_postmedia = PostMedia.objects.order_by("id")
-        return cls.objects.defer("raw_data", "embedding").prefetch_related(
-            Prefetch("user", queryset=annotated_users),
-            Prefetch("postmedia_set", queryset=ordered_postmedia),
+        return (
+            cls.objects.select_related("user")
+            .only(
+                "id",
+                "user_id",
+                "variant",
+                "thumbnail",
+                "blur_data_url",
+                "width",
+                "height",
+                "caption",
+                "post_created_at",
+                "created_at",
+                "updated_at",
+                "user__uuid",
+                "user__username",
+            )
+            .annotate(first_media=first_media)
+        )
+
+    @classmethod
+    def detail_queryset(cls):
+        """Return a Post queryset with only detail columns and ordered media."""
+        ordered_postmedia = PostMedia.objects.only(
+            "id",
+            "post_id",
+            "media",
+            "thumbnail",
+            "blur_data_url",
+        ).order_by("id")
+        return (
+            cls.objects.select_related("user")
+            .only(
+                "id",
+                "user_id",
+                "variant",
+                "thumbnail",
+                "blur_data_url",
+                "caption",
+                "post_created_at",
+                "created_at",
+                "updated_at",
+                "user__uuid",
+                "user__username",
+                "user__full_name",
+                "user__profile_picture",
+                "user__is_verified",
+                "user__is_private",
+            )
+            .prefetch_related(
+                Prefetch("postmedia_set", queryset=ordered_postmedia),
+            )
         )
 
     @classmethod

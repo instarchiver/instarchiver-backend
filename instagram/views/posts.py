@@ -33,6 +33,7 @@ from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
 from instagram.views.mixins import CachedListMixin
+from instagram.views.mixins import build_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -61,8 +62,11 @@ class PostListView(CachedListMixin, ListCreateAPIView):
             return CreatePostSerializer
         return PostListSerializer
 
+    def get_cache_key(self, request):
+        return build_cache_key(self.cache_prefix, request)
+
     def get_queryset(self):
-        return Post.detail_queryset().order_by("-created_at")
+        return Post.list_queryset()
 
     @post_archive_schema
     def post(self, request, *args, **kwargs):
@@ -137,7 +141,7 @@ class PostDetailView(RetrieveAPIView):
     def retrieve(self, request, *args, **kwargs):
         """Retrieve post detail with 30-second caching."""
         post_id = kwargs.get(self.lookup_field)
-        cache_key = f"post_detail_{post_id}"
+        cache_key = build_cache_key("post_detail", request)
 
         # Try to get cached response
         cached_response = cache.get(cache_key)
@@ -180,7 +184,7 @@ class PostAISearchView(ListAPIView):
 
         # Filter posts with embeddings and order by similarity
         return (
-            Post.detail_queryset()
+            Post.list_queryset()
             .filter(embedding__isnull=False)
             .annotate(
                 similarity_score=1 - L2Distance("embedding", query_embedding),
@@ -198,12 +202,16 @@ class PostAISearchView(ListAPIView):
         return super().get(request, *args, **kwargs)
 
 
-class PostSimilarView(ListAPIView):
+class PostSimilarView(CachedListMixin, ListAPIView):
     """Get similar posts based on embedding similarity using L2Distance."""
 
+    cache_prefix = "post_similar"
     serializer_class = PostListSerializer
     pagination_class = SimilarCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
+
+    def get_cache_key(self, request):
+        return build_cache_key(self.cache_prefix, request)
 
     @extend_schema(
         summary="Get similar posts",
@@ -232,7 +240,7 @@ class PostSimilarView(ListAPIView):
             embedding,
         )
         return (
-            Post.detail_queryset()
+            Post.list_queryset()
             .filter(embedding__isnull=False)
             .exclude(id=post_id)
             .order_by(distance, "id")

@@ -6,4 +6,4 @@ set -o nounset
 
 python /app/manage.py collectstatic --noinput
 
-exec /usr/local/bin/gunicorn config.asgi:application --bind 0.0.0.0:5000 --chdir=/app -k uvicorn_worker.UvicornWorker --workers 3 --max-requests 1000 --max-requests-jitter 50 --worker-tmp-dir /dev/shm --no-control-socket
+exec /usr/local/bin/gunicorn config.wsgi:application --bind 0.0.0.0:5000 --chdir=/app -k gthread --workers 4 --threads 6 --max-requests 50000 --max-requests-jitter 10000 --keep-alive 65 --worker-tmp-dir /dev/shm --no-control-socket
