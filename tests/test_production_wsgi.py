@@ -142,27 +142,52 @@ class ProductionWSGISettingsTest(TestCase):
         _run_production_python(script)
 
     def test_production_start_script_uses_wsgi_gthread(self):
-        """Run Gunicorn with config.wsgi:application and gthread workers."""
+        """Run Gunicorn with config.wsgi:application and tuned gthread workers."""
         content = (BASE_DIR / "compose/production/django/start").read_text()
         assert "config.wsgi:application" in content
         assert "-k gthread" in content
-        assert "--workers 3" in content
-        assert "--threads 4" in content
-        assert "--max-requests 5000" in content
-        assert "--max-requests-jitter 500" in content
+        assert "--workers 4" in content
+        assert "--threads 6" in content
+        assert "--max-requests 50000" in content
+        assert "--max-requests-jitter 10000" in content
+        assert "--keep-alive 65" in content
         assert "config.asgi:application" not in content
         assert "uvicorn_worker" not in content
+
+    def _service_block(self, content: str, service: str) -> str:
+        section_start = content.index(f"\n  {service}") + 1
+        after_header = section_start + len(f"  {service}")
+        next_match = re.search(r"\n  [a-z]", content[after_header:])
+        return (
+            content[section_start:]
+            if next_match is None
+            else content[section_start : after_header + next_match.start()]
+        )
 
     def test_production_compose_isolates_celery_conn_max_age(self):
         """Keep Celery and Flower services on CONN_MAX_AGE=0."""
         content = (BASE_DIR / "docker-compose.production.yml").read_text()
         for service in ("celeryworker:", "celerybeat:", "flower:"):
-            section_start = content.index(f"\n  {service}") + 1
-            after_header = section_start + len(f"  {service}")
-            next_match = re.search(r"\n  [a-z]", content[after_header:])
-            block = (
-                content[section_start:]
-                if next_match is None
-                else content[section_start : after_header + next_match.start()]
-            )
+            block = self._service_block(content, service)
             assert "CONN_MAX_AGE=0" in block, f"{service} must set CONN_MAX_AGE=0"
+
+    def test_production_compose_tuning_limits(self):
+        """Check Django and Celery Beat memory limits and PgBouncer pool settings."""
+        content = (BASE_DIR / "docker-compose.production.yml").read_text()
+        django_block = self._service_block(content, "django:")
+        beat_block = self._service_block(content, "celerybeat:")
+        pgbouncer_block = self._service_block(content, "pgbouncer:")
+
+        assert "mem_limit: 2048m" in django_block
+        assert "mem_limit: 1024m" in beat_block
+        assert "DEFAULT_POOL_SIZE=25" in pgbouncer_block
+        assert "MAX_CLIENT_CONN=150" in pgbouncer_block
+
+    def test_production_nginx_upstream_keepalive(self):
+        """Configure upstream django keepalive shorter than Gunicorn keep-alive."""
+        content = (BASE_DIR / "compose/production/nginx/default.conf").read_text()
+        upstream_match = re.search(r"upstream\s+django\s*\{([^}]*)\}", content)
+        assert upstream_match is not None
+        upstream_block = upstream_match.group(1)
+        assert "keepalive 32 local;" in upstream_block
+        assert "keepalive_timeout 55s;" in upstream_block
