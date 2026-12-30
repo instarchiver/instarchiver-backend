@@ -11,7 +11,7 @@ flower==2.2.0  # https://github.com/mher/flower
 uvicorn[standard]==0.58.0  # https://github.com/encode/uvicorn
 uvicorn-worker==0.4.0  # https://github.com/Kludex/uvicorn-worker
 boto3==1.44.22  # https://github.com/boto/boto3
-Pygments==2.21.0  # https://pygments.org/
+Pygments==2.21.1  # https://pygments.org/
 
 # Django
 # ------------------------------------------------------------------------------
