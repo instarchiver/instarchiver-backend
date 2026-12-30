@@ -56,3 +56,22 @@ def test_traces_sampler_ignores_parent_sampled_header():
         )
         == 0.0
     )
+
+
+def test_traces_sampler_drops_docs_and_schema_without_prefix_false_positives():
+    expected_rate = 0.05
+    sampler = build_traces_sampler(expected_rate)
+
+    for ignored_path in (
+        "/docs",
+        "/docs/",
+        "/docs/schema.json",
+        "/schema",
+        "/schema/",
+    ):
+        assert sampler({"wsgi_environ": {"PATH_INFO": ignored_path}}) == 0.0
+        assert sampler({"asgi_scope": {"path": ignored_path}}) == 0.0
+
+    for sampled_path in ("/docs-foo", "/schema-foo"):
+        assert sampler({"wsgi_environ": {"PATH_INFO": sampled_path}}) == expected_rate
+        assert sampler({"asgi_scope": {"path": sampled_path}}) == expected_rate
