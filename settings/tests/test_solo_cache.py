@@ -3,6 +3,7 @@ import tempfile
 from http import HTTPStatus
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urljoin
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -13,6 +14,7 @@ from django.test import TestCase
 from django.test import override_settings
 from django.urls import reverse
 
+from settings.models import ArchiveSetting
 from settings.models import CoreAPISetting
 from settings.models import FirebaseAdminSetting
 from settings.models import FrontendSetting
@@ -270,3 +272,110 @@ class SoloCacheAdminSaveTest(TestCase):
         )
         simple_history_response = self.client.get(simple_history_url)
         assert simple_history_response.status_code == HTTPStatus.OK
+
+    def test_archive_setting_admin_save_and_revert_update_cache(self):
+        changelist_url = reverse("admin:settings_archivesetting_changelist")
+        changelist_response = self.client.get(changelist_url)
+        assert changelist_response.status_code == HTTPStatus.OK
+
+        setting = ArchiveSetting.get_solo()
+        assert setting.max_post_archives_per_day == 1000  # noqa: PLR2004
+
+        create_response = self.client.post(
+            changelist_url,
+            data={"max_post_archives_per_day": "250"},
+        )
+        assert create_response.status_code == HTTPStatus.FOUND
+
+        with self.assertNumQueries(0):
+            updated = ArchiveSetting.get_solo()
+        assert updated.max_post_archives_per_day == 250  # noqa: PLR2004
+
+        change_url = reverse(
+            "admin:settings_archivesetting_change",
+            args=(setting.pk,),
+        )
+        change_response = self.client.post(
+            change_url,
+            data={"max_post_archives_per_day": "500"},
+        )
+        assert change_response.status_code == HTTPStatus.FOUND
+
+        with self.assertNumQueries(0):
+            changed = ArchiveSetting.get_solo()
+        assert changed.max_post_archives_per_day == 500  # noqa: PLR2004
+
+        history_records = list(
+            ArchiveSetting.history.order_by("history_date", "history_id"),
+        )
+        assert [record.max_post_archives_per_day for record in history_records] == [
+            250,
+            500,
+        ]
+        assert history_records[-1].history_user == self.superuser
+
+        history_url = reverse("admin:settings_archivesetting_history")
+        history_response = self.client.get(history_url)
+        assert history_response.status_code == HTTPStatus.OK
+
+        revert_record = history_records[0]
+        simple_history_url = reverse(
+            "admin:settings_archivesetting_simple_history",
+            args=(setting.pk, revert_record.pk),
+        )
+        simple_history_response = self.client.get(simple_history_url)
+        assert simple_history_response.status_code == HTTPStatus.OK
+
+        revert_response = self.client.post(
+            simple_history_url,
+            data={"max_post_archives_per_day": "250"},
+        )
+        assert revert_response.status_code == HTTPStatus.FOUND
+        redirect_url = urljoin(simple_history_url, revert_response["Location"])
+        assert redirect_url == f"/admin/settings/archivesetting/{setting.pk}/"
+        follow_response = self.client.get(redirect_url, follow=True)
+        assert follow_response.status_code == HTTPStatus.OK
+        assert follow_response.redirect_chain == [
+            (f"/admin/settings/archivesetting/{setting.pk}/change/", HTTPStatus.FOUND),
+        ]
+
+        setting.refresh_from_db()
+        assert setting.max_post_archives_per_day == 250  # noqa: PLR2004
+        with self.assertNumQueries(0):
+            reverted = ArchiveSetting.get_solo()
+        assert reverted.max_post_archives_per_day == 250  # noqa: PLR2004
+
+    def test_archive_setting_admin_rejects_invalid_values_without_mutating_cache(self):
+        setting = ArchiveSetting.get_solo()
+        setting.max_post_archives_per_day = 250
+        setting.save()
+
+        change_url = reverse(
+            "admin:settings_archivesetting_change",
+            args=(setting.pk,),
+        )
+        for bad_value in ("-1", "", "2147483648"):
+            response = self.client.post(
+                change_url,
+                data={"max_post_archives_per_day": bad_value},
+            )
+            assert response.status_code == HTTPStatus.OK
+            setting.refresh_from_db()
+            assert setting.max_post_archives_per_day == 250  # noqa: PLR2004
+            with self.assertNumQueries(0):
+                cached = ArchiveSetting.get_solo()
+            assert cached.max_post_archives_per_day == 250  # noqa: PLR2004
+
+    def test_archive_setting_admin_forbids_staff_without_permission(self):
+        staff_user = DjangoUser.objects.create_user(
+            username="plainstaff",
+            password="testpassword123",  # noqa: S106
+            email="plainstaff@example.com",
+            is_staff=True,
+        )
+        self.client.force_login(staff_user)
+
+        changelist_url = reverse("admin:settings_archivesetting_changelist")
+        response = self.client.get(changelist_url)
+        assert response.status_code == HTTPStatus.FORBIDDEN
+        assert not ArchiveSetting.history.exists()

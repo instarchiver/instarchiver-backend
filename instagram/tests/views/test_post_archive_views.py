@@ -3,7 +3,9 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.test import Client
 from django.test import TestCase
+from django.test import override_settings
 from django.urls import reverse
 from django.utils import timezone
 from kombu.exceptions import OperationalError
@@ -19,7 +21,7 @@ from instagram.models import User as InstagramUser
 from instagram.tests.factories import InstagramUserFactory
 from instagram.tests.factories import PostFactory
 from instagram.utils import shortcode_to_media_id
-from instagram.views.posts import PostListView
+from settings.models import ArchiveSetting
 
 
 def _saveapi_post_response(**overrides):
@@ -95,6 +97,11 @@ class PostArchiveViewTest(TestCase):
         ):
             process_post_archive_request.apply(args=args)
         return response, PostArchiveRequest.objects.get(pk=response.data["id"])
+
+    def _set_daily_limit(self, limit):
+        setting = ArchiveSetting.get_solo()
+        setting.max_post_archives_per_day = limit
+        setting.save()
 
     def _make_requests(self, count, user=None, **fields):
         fields.setdefault("status", PostArchiveRequest.STATUS_SUCCESS)
@@ -345,8 +352,8 @@ class PostArchiveViewTest(TestCase):
         assert archive_request.status == PostArchiveRequest.STATUS_SUCCESS
         assert archive_request.post.caption == "helloworld"
 
-    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
     def test_daily_archive_quota_is_enforced_per_user(self):
+        self._set_daily_limit(3)
         self._make_requests(2)
         self._make_requests(1, status=PostArchiveRequest.STATUS_PENDING, created=None)
 
@@ -354,6 +361,7 @@ class PostArchiveViewTest(TestCase):
             {"url": "https://www.instagram.com/p/QuotaOver/"},
         )
         assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        assert "limit of 3 post archives" in response.data["detail"]
         mock_delay.assert_not_called()
         rejected = PostArchiveRequest.objects.get(
             status=PostArchiveRequest.STATUS_REJECTED,
@@ -370,8 +378,8 @@ class PostArchiveViewTest(TestCase):
         )
         assert other_resp.status_code == status.HTTP_202_ACCEPTED
 
-    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 1)
     def test_quota_ignores_old_failed_rejected_and_existing_post_requests(self):
+        self._set_daily_limit(1)
         self._make_requests(1, status=PostArchiveRequest.STATUS_FAILED, created=None)
         self._make_requests(1, status=PostArchiveRequest.STATUS_REJECTED, created=None)
         self._make_requests(1, created=False)
@@ -627,14 +635,102 @@ class PostArchiveViewTest(TestCase):
         assert archive_request.post_id == "4035036114023448895"
         mock_fetch.assert_not_called()
 
-    @patch.object(PostListView, "MAX_POST_ARCHIVES_PER_DAY", 3)
     def test_raw_is_enforced_by_daily_archive_quota(self):
+        self._set_daily_limit(3)
         self._make_requests(3)
 
         response, mock_delay = self._post({"raw": self._raw_image_post_payload()})
 
         assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
         mock_delay.assert_not_called()
+
+    def test_default_daily_archive_limit_is_1000_when_setting_row_missing(self):
+        ArchiveSetting.objects.all().delete()
+        PostArchiveRequest.objects.bulk_create(
+            [
+                PostArchiveRequest(
+                    user=self.django_user,
+                    status=PostArchiveRequest.STATUS_SUCCESS,
+                    created=True,
+                )
+                for _ in range(1000)
+            ],
+        )
+
+        response, mock_delay = self._post(
+            {"url": "https://www.instagram.com/p/DefaultLimit/"},
+        )
+
+        assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        assert "limit of 1000 post archives" in response.data["detail"]
+        mock_delay.assert_not_called()
+        assert ArchiveSetting.objects.get().max_post_archives_per_day == 1000  # noqa: PLR2004
+
+    def test_session_auth_post_does_not_attribute_archive_setting_history_to_user(self):
+        session_client = Client()
+        session_client.force_login(self.django_user)
+
+        with patch.object(process_post_archive_request, "delay"):
+            response = session_client.post(
+                self.url,
+                json.dumps({"url": "https://www.instagram.com/p/SessionAuth/"}),
+                content_type="application/json",
+            )
+
+        assert response.status_code == status.HTTP_202_ACCEPTED
+        assert not ArchiveSetting.history.filter(history_user=self.django_user).exists()
+
+    def test_zero_limit_blocks_first_request_without_counting_archives(self):
+        self._set_daily_limit(0)
+
+        with patch.object(PostArchiveRequest, "count_recent_archives") as mock_count:
+            response, mock_delay = self._post(
+                {"url": "https://www.instagram.com/p/KillSwitch/"},
+            )
+
+        assert response.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        assert "limit of 0 post archives" in response.data["detail"]
+        mock_count.assert_not_called()
+        mock_delay.assert_not_called()
+
+    def test_raising_limit_unblocks_user_immediately(self):
+        self._set_daily_limit(1)
+        self._make_requests(1)
+
+        blocked, _ = self._post({"url": "https://www.instagram.com/p/BlockedFirst/"})
+        assert blocked.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+
+        self._set_daily_limit(2)
+
+        unblocked, _ = self._post({"url": "https://www.instagram.com/p/NowAllowed/"})
+        assert unblocked.status_code == status.HTTP_202_ACCEPTED
+
+    @override_settings(SOLO_CACHE="default", SOLO_CACHE_TIMEOUT=60)
+    def test_admin_limit_update_applies_immediately_with_solo_cache(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+        self._set_daily_limit(1)
+        self._make_requests(1)
+
+        blocked, _ = self._post({"url": "https://www.instagram.com/p/CachedBlock/"})
+        assert blocked.status_code == status.HTTP_429_TOO_MANY_REQUESTS
+
+        superuser = UserFactory(is_staff=True, is_superuser=True)
+        admin_client = Client()
+        admin_client.force_login(superuser)
+        setting = ArchiveSetting.get_solo()
+        change_url = reverse(
+            "admin:settings_archivesetting_change",
+            args=(setting.pk,),
+        )
+        admin_response = admin_client.post(
+            change_url,
+            data={"max_post_archives_per_day": "2"},
+        )
+        assert admin_response.status_code == status.HTTP_302_FOUND
+
+        unblocked, _ = self._post({"url": "https://www.instagram.com/p/AfterAdmin/"})
+        assert unblocked.status_code == status.HTTP_202_ACCEPTED
 
     def test_unauthenticated_raw_request_is_rejected(self):
         response, _ = self._post(

@@ -255,6 +255,13 @@ UNFOLD = {
                             "admin:settings_frontendsetting_changelist",
                         ),
                     },
+                    {
+                        "title": "Archive Settings",
+                        "icon": "tune",
+                        "link": reverse_lazy(
+                            "admin:settings_archivesetting_changelist",
+                        ),
+                    },
                 ],
             },
         ],

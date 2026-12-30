@@ -196,7 +196,7 @@ Main URL configuration in [config/urls.py](config/urls.py):
 - Root (`/`) redirects to API docs
 - `/admin/` - Django admin interface
 - `/authentication/` - Firebase auth endpoints
-- `/instagram/` - Instagram archiving endpoints. POST /instagram/posts/ validates the payload, checks the daily quota, saves a `PostArchiveRequest`, queues `process_post_archive_request` and replies 202 with the request id and status. The task saves the post later, so the response never includes it. The daily quota counts the user's pending and processing requests from the last 24 hours, plus the successful ones that saved a new post. POST /instagram/stories/ follows the same steps for one story sent by the browser extension as `{"raw": {...}}`, where `productType` must be `story`. It saves a `StoryArchiveRequest`, queues `process_story_archive_request` and has its own daily quota of 1000. Media URLs in the payload are not checked against Instagram hosts
+- `/instagram/` - Instagram archiving endpoints. POST /instagram/posts/ validates the payload, checks the daily quota from `ArchiveSetting.max_post_archives_per_day` (default 1000), saves a `PostArchiveRequest`, queues `process_post_archive_request` and replies 202 with the request id and status. The task saves the post later, so the response never includes it. The daily quota counts the user's pending and processing requests from the last 24 hours, plus the successful ones that saved a new post. POST /instagram/stories/ follows the same steps for one story sent by the browser extension as `{"raw": {...}}`, where `productType` must be `story`. It saves a `StoryArchiveRequest`, queues `process_story_archive_request` and has its own daily quota of 1000. Media URLs in the payload are not checked against Instagram hosts
 - `/telegram/webhook/` - Telegram webhook. It checks the `X-Telegram-Bot-Api-Secret-Token` header, creates or updates the sender's `TelegramUser`, then passes the message to a command method on `TelegramWebhookView` (`handle_start()` for /start, `handle_unknown()` for anything else). To add a command, write a new method and add it to the dispatch dict in `_handle_update()`. Replies go through `_reply()`, which queues the `reply_to_message` Celery task. The webhook only handles private chats and skips duplicate `update_id`s.
 - `/health/` - Health check endpoints
 - `/docs/` - Swagger/OpenAPI documentation (drf-spectacular)
@@ -223,6 +223,7 @@ API routers in [config/api_router.py](config/api_router.py) use DRF's DefaultRou
 - `FirebaseAdminSetting` - Firebase service account JSON
 - `StripeSetting` - Stripe payment credentials
 - `TelegramSetting` - Telegram bot token and webhook secret. Register the webhook with the "Set Webhook" action on its admin page. Open the admin over HTTPS, because Telegram rejects plain HTTP webhook URLs.
+- `ArchiveSetting` - Daily post archive limit per user (`max_post_archives_per_day`, default 1000; 0 blocks all post archives).
 - All use `SingletonModel` from `django-solo` for single-instance configuration
 
 ### External API Integration

@@ -34,6 +34,7 @@ from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
 from instagram.views.mixins import CachedListMixin
 from instagram.views.mixins import build_cache_key
+from settings.models import ArchiveSetting
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,6 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     serializer_class = PostListSerializer
     pagination_class = PostCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
-    MAX_POST_ARCHIVES_PER_DAY = 1000
 
     filter_backends = [
         filters.SearchFilter,
@@ -82,16 +82,20 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        since = timezone.now() - timedelta(hours=24)
-        recent_archives = PostArchiveRequest.count_recent_archives(request.user, since)
-        if recent_archives >= self.MAX_POST_ARCHIVES_PER_DAY:
+        limit = ArchiveSetting.get_solo().max_post_archives_per_day
+        if limit == 0 or (
+            PostArchiveRequest.count_recent_archives(
+                request.user,
+                timezone.now() - timedelta(hours=24),
+            )
+            >= limit
+        ):
             PostArchiveRequest.log(
                 request,
                 data,
                 status=PostArchiveRequest.STATUS_REJECTED,
                 response_status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             )
-            limit = self.MAX_POST_ARCHIVES_PER_DAY
             return Response(
                 {
                     "detail": (
