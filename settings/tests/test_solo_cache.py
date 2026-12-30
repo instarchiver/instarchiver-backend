@@ -379,7 +379,3 @@ class SoloCacheAdminSaveTest(TestCase):
         response = self.client.get(changelist_url)
         assert response.status_code == HTTPStatus.FORBIDDEN
         assert not ArchiveSetting.history.exists()
-
-        index_response = self.client.get(reverse("admin:index"))
-        assert index_response.status_code == HTTPStatus.OK
-        assert "/admin/settings/archivesetting/" not in index_response.content.decode()

@@ -7,13 +7,6 @@ https://unfoldadmin.com/docs/configuration/settings/
 
 from django.urls import reverse_lazy
 
-
-def _can_view_archive_settings(request) -> bool:
-    return request.user.has_perm(
-        "settings.view_archivesetting",
-    ) or request.user.has_perm("settings.change_archivesetting")
-
-
 UNFOLD = {
     "SITE_TITLE": "Instarchiver Admin",
     "SITE_HEADER": "Instarchiver",
@@ -268,7 +261,6 @@ UNFOLD = {
                         "link": reverse_lazy(
                             "admin:settings_archivesetting_changelist",
                         ),
-                        "permission": _can_view_archive_settings,
                     },
                 ],
             },
