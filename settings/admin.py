@@ -14,6 +14,7 @@ from unfold.decorators import action
 from core.utils import openai
 from core.utils import saveapi
 
+from .models import ArchiveSetting
 from .models import CoreAPISetting
 from .models import FirebaseAdminSetting
 from .models import FrontendSetting
@@ -301,6 +302,26 @@ class FrontendSettingAdmin(SimpleHistoryAdmin, SingletonModelAdmin, ModelAdmin):
             {
                 "fields": ("allow_add_user",),
                 "description": "Control frontend feature availability",
+            },
+        ),
+        (
+            "Timestamps",
+            {
+                "fields": ("created_at", "updated_at"),
+            },
+        ),
+    )
+    readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(ArchiveSetting)
+class ArchiveSettingAdmin(SimpleHistoryAdmin, SingletonModelAdmin, ModelAdmin):
+    fieldsets = (
+        (
+            "Post Archive Limits",
+            {
+                "fields": ("max_post_archives_per_day",),
+                "description": "Configure daily post archiving limits",
             },
         ),
         (

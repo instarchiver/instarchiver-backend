@@ -8,6 +8,8 @@ from solo.models import SingletonModel
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_POST_ARCHIVES_PER_DAY = 1000
+
 
 class OpenAISetting(SingletonModel):
     api_key = models.CharField(
@@ -234,3 +236,23 @@ class FrontendSetting(SingletonModel):
 
     class Meta:
         verbose_name = "Frontend Setting"
+
+
+class ArchiveSetting(SingletonModel):
+    max_post_archives_per_day = models.PositiveIntegerField(
+        default=DEFAULT_MAX_POST_ARCHIVES_PER_DAY,
+        help_text=(
+            "Maximum number of post archives allowed per user in a rolling "
+            "24-hour window. Set to 0 to temporarily block all post archives."
+        ),
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    history = HistoricalRecords()
+
+    def __str__(self):
+        return "Archive Settings"
+
+    class Meta:
+        verbose_name = "Archive Setting"
