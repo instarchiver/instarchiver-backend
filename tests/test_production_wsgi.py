@@ -166,22 +166,32 @@ class ProductionWSGISettingsTest(TestCase):
 
     def test_production_compose_isolates_celery_conn_max_age(self):
         """Keep Celery and Flower services on CONN_MAX_AGE=0."""
-        content = (BASE_DIR / "docker-compose.production.yml").read_text()
-        for service in ("celeryworker:", "celerybeat:", "flower:"):
-            block = self._service_block(content, service)
-            assert "CONN_MAX_AGE=0" in block, f"{service} must set CONN_MAX_AGE=0"
+        for compose_file in (
+            "docker-compose.production.yml",
+            "docker-compose.ghcr.yml",
+        ):
+            content = (BASE_DIR / compose_file).read_text()
+            for service in ("celeryworker:", "celerybeat:", "flower:"):
+                block = self._service_block(content, service)
+                assert "CONN_MAX_AGE=0" in block, (
+                    f"{compose_file} {service} must set CONN_MAX_AGE=0"
+                )
 
     def test_production_compose_tuning_limits(self):
         """Check Django and Celery Beat memory limits and PgBouncer pool settings."""
-        content = (BASE_DIR / "docker-compose.production.yml").read_text()
-        django_block = self._service_block(content, "django:")
-        beat_block = self._service_block(content, "celerybeat:")
-        pgbouncer_block = self._service_block(content, "pgbouncer:")
+        for compose_file in (
+            "docker-compose.production.yml",
+            "docker-compose.ghcr.yml",
+        ):
+            content = (BASE_DIR / compose_file).read_text()
+            django_block = self._service_block(content, "django:")
+            beat_block = self._service_block(content, "celerybeat:")
+            pgbouncer_block = self._service_block(content, "pgbouncer:")
 
-        assert "mem_limit: 2048m" in django_block
-        assert "mem_limit: 1024m" in beat_block
-        assert "DEFAULT_POOL_SIZE=25" in pgbouncer_block
-        assert "MAX_CLIENT_CONN=150" in pgbouncer_block
+            assert "mem_limit: 2048m" in django_block
+            assert "mem_limit: 1024m" in beat_block
+            assert "DEFAULT_POOL_SIZE=25" in pgbouncer_block
+            assert "MAX_CLIENT_CONN=150" in pgbouncer_block
 
     def test_production_nginx_upstream_keepalive(self):
         """Configure upstream django keepalive shorter than Gunicorn keep-alive."""

@@ -10,7 +10,7 @@ services:
   django: &django
     image: ghcr.io/instarchiver/instarchiver-backend/django:latest
     restart: unless-stopped
-    mem_limit: 1024m
+    mem_limit: 2048m
     volumes:
       - instarchiver_production_django_media:/app/core/media
     depends_on:
@@ -42,6 +42,8 @@ services:
       - DB_HOST=postgres
       - AUTH_TYPE=scram-sha-256
       - POOL_MODE=transaction
+      - DEFAULT_POOL_SIZE=25
+      - MAX_CLIENT_CONN=150
     depends_on:
       - postgres
     healthcheck:
@@ -63,17 +65,24 @@ services:
     <<: *django
     image: ghcr.io/instarchiver/instarchiver-backend/django:latest
     mem_limit: 1024m
+    environment:
+      - CONN_MAX_AGE=0
     command: /start-celeryworker
 
   celerybeat:
     <<: *django
     image: ghcr.io/instarchiver/instarchiver-backend/django:latest
+    mem_limit: 1024m
+    environment:
+      - CONN_MAX_AGE=0
     command: /start-celerybeat
 
   flower:
     <<: *django
     image: ghcr.io/instarchiver/instarchiver-backend/django:latest
     mem_limit: 256m
+    environment:
+      - CONN_MAX_AGE=0
     command: /start-flower
 
   nginx:
