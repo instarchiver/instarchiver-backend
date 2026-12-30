@@ -185,6 +185,7 @@ STATICFILES_FINDERS = [
     "django.contrib.staticfiles.finders.FileSystemFinder",
     "django.contrib.staticfiles.finders.AppDirectoriesFinder",
 ]
+STATIC_DOCS_DIR = None
 
 # MEDIA
 # ------------------------------------------------------------------------------
@@ -394,6 +395,7 @@ SPECTACULAR_SETTINGS = {
     "VERSION": "1.0.0",
     # "SERVE_PERMISSIONS": ["rest_framework.permissions.IsAdminUser"],
     "SCHEMA_PATH_PREFIX": "/api/",
+    "SERVE_INCLUDE_SCHEMA": False,
 }
 # Django Unfold configuration is imported from unfold_admin.py
 # ------------------------------------------------------------------------------

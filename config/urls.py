@@ -6,8 +6,6 @@ from django.urls import include
 from django.urls import path
 from django.views import defaults as default_views
 from django.views.generic import RedirectView
-from drf_spectacular.views import SpectacularAPIView
-from drf_spectacular.views import SpectacularSwaggerView
 from health_check.views import HealthCheckView
 from redis.asyncio import Redis as RedisClient
 
@@ -54,14 +52,26 @@ if settings.DEBUG:
     urlpatterns += staticfiles_urlpatterns()
 
 # API URLS
-urlpatterns += [
-    path("schema/", SpectacularAPIView.as_view(), name="api-schema"),
-    path(
-        "docs/",
-        SpectacularSwaggerView.as_view(url_name="api-schema"),
-        name="api-docs",
-    ),
-]
+if settings.STATIC_DOCS_DIR:
+    from core.utils.api_docs import StaticDocsView
+    from core.utils.api_docs import StaticSchemaView
+
+    urlpatterns += [
+        path("schema/", StaticSchemaView.as_view(), name="api-schema"),
+        path("docs/", StaticDocsView.as_view(), name="api-docs"),
+    ]
+else:
+    from drf_spectacular.views import SpectacularAPIView
+    from drf_spectacular.views import SpectacularSwaggerView
+
+    urlpatterns += [
+        path("schema/", SpectacularAPIView.as_view(), name="api-schema"),
+        path(
+            "docs/",
+            SpectacularSwaggerView.as_view(url_name="api-schema"),
+            name="api-docs",
+        ),
+    ]
 
 if settings.DEBUG:
     # This allows the error pages to be debugged during development, just visit

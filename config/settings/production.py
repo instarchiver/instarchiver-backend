@@ -1,5 +1,6 @@
 # ruff: noqa: E501
 import logging
+from pathlib import Path
 
 import sentry_sdk
 from sentry_sdk.integrations.celery import CeleryIntegration
@@ -7,9 +8,11 @@ from sentry_sdk.integrations.django import DjangoIntegration
 from sentry_sdk.integrations.logging import LoggingIntegration
 from sentry_sdk.integrations.redis import RedisIntegration
 
+from core.utils.api_docs import add_static_docs_headers
 from core.utils.sentry import build_traces_sampler
 
 from .base import *  # noqa: F403
+from .base import BASE_DIR
 from .base import DATABASES
 from .base import INSTALLED_APPS
 from .base import REDIS_URL
@@ -250,5 +253,15 @@ REST_FRAMEWORK = {
 SPECTACULAR_SETTINGS["SERVERS"] = [
     {"url": "https://api.instarchiver.net", "description": "Production server"},
 ]
+STATIC_DOCS_DIR = Path(
+    env("DJANGO_STATIC_DOCS_DIR", default=str(BASE_DIR / "static_docs")),
+)
+WHITENOISE_ROOT = str(STATIC_DOCS_DIR) if STATIC_DOCS_DIR.is_dir() else None
+WHITENOISE_INDEX_FILE = True
+WHITENOISE_MIMETYPES = {
+    ".yaml": "application/vnd.oai.openapi",
+    ".yml": "application/vnd.oai.openapi",
+}
+WHITENOISE_ADD_HEADERS_FUNCTION = add_static_docs_headers
 # Your stuff...
 # ------------------------------------------------------------------------------

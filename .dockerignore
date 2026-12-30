@@ -12,3 +12,4 @@ venv
 .git
 .envs/
 staticfiles/
+static_docs/
