@@ -5,6 +5,8 @@ from django.core.cache import cache
 from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
@@ -34,12 +36,22 @@ from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
 from instagram.views.mixins import CachedListMixin
 from instagram.views.mixins import build_cache_key
+from instagram.views.mixins import build_canonical_cache_key
 
 logger = logging.getLogger(__name__)
 
 
 class PostListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "post_list"
+    view_count_cache_ttl = 300
+    cache_query_params = (
+        "page_size",
+        "cursor",
+        "search",
+        "user",
+        "variant",
+        "ordering",
+    )
     queryset = Post.objects.all().order_by("-created_at")
     serializer_class = PostListSerializer
     pagination_class = PostCursorPagination
@@ -53,7 +65,7 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     ]
     search_fields = ["user__username", "user__full_name", "user__biography", "caption"]
     filterset_fields = ["user", "variant"]
-    ordering_fields = ["created_at", "updated_at", "post_created_at"]
+    ordering_fields = ["created_at", "updated_at", "post_created_at", "view_count"]
     ordering = "-post_created_at"
 
     def get_serializer_class(self):
@@ -63,10 +75,47 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         return PostListSerializer
 
     def get_cache_key(self, request):
-        return build_cache_key(self.cache_prefix, request)
+        return build_canonical_cache_key(
+            self.cache_prefix,
+            request,
+            self.cache_query_params,
+        )
+
+    def get_cache_ttl(self, request) -> int:
+        if getattr(self.paginator, "_using_offset_cursor", False):
+            return self.view_count_cache_ttl
+        return self.cache_ttl
 
     def get_queryset(self):
         return Post.list_queryset()
+
+    def hydrate_popular_page(self, pks: list[str]) -> list[Post]:
+        """Load lean list records for selected primary keys while preserving order."""
+        by_id = {post.id: post for post in Post.list_queryset().filter(id__in=pks)}
+        return [by_id[pk] for pk in pks if pk in by_id]
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="ordering",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description=(
+                    "Sort field: created_at, -created_at, updated_at, -updated_at, "
+                    "post_created_at, -post_created_at (default), view_count, or "
+                    "-view_count. Primary view_count ordering caps pagination at "
+                    "200 results without exposing view counts."
+                ),
+            ),
+        ],
+        responses={
+            200: PostListSerializer(many=True),
+            404: OpenApiResponse(description="Invalid cursor"),
+        },
+    )
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
 
     @post_archive_schema
     def post(self, request, *args, **kwargs):

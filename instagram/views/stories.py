@@ -7,6 +7,8 @@ from django.db.models import Prefetch
 from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
@@ -37,6 +39,7 @@ from instagram.serializers.stories import StoryDetailSerializer
 from instagram.serializers.stories import StoryListSerializer
 from instagram.tasks.story import increment_story_view_count
 from instagram.views.mixins import CachedListMixin
+from instagram.views.mixins import build_canonical_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -57,21 +60,39 @@ def _annotated_users():
 
 class StoryListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "story_list"
+    view_count_cache_ttl = 300
+    cache_query_params = ("page_size", "cursor", "search", "user", "ordering")
     serializer_class = StoryListSerializer
     pagination_class = StoryCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
     MAX_STORY_ARCHIVES_PER_DAY = 1000
 
-    filter_backends = [filters.SearchFilter, DjangoFilterBackend]
+    filter_backends = [
+        filters.SearchFilter,
+        DjangoFilterBackend,
+        filters.OrderingFilter,
+    ]
     search_fields = ["user__username", "user__full_name", "user__biography"]
     filterset_fields = ["user"]
+    ordering_fields = ["created_at", "view_count"]
+    ordering = "-created_at"
+
+    def get_cache_key(self, request):
+        return build_canonical_cache_key(
+            self.cache_prefix,
+            request,
+            self.cache_query_params,
+        )
+
+    def get_cache_ttl(self, request) -> int:
+        if getattr(self.paginator, "_using_offset_cursor", False):
+            return self.view_count_cache_ttl
+        return self.cache_ttl
 
     def get_queryset(self):
         users = _annotated_users().defer(*LIST_USER_DEFERRED)
-        return (
-            Story.objects.only(*STORY_FIELDS)
-            .prefetch_related(Prefetch("user", queryset=users))
-            .order_by("-created_at")
+        return Story.objects.only(*STORY_FIELDS).prefetch_related(
+            Prefetch("user", queryset=users),
         )
 
     def get_serializer_class(self):
@@ -79,6 +100,28 @@ class StoryListView(CachedListMixin, ListCreateAPIView):
         if self.request.method == "POST":
             return CreateStorySerializer
         return StoryListSerializer
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="ordering",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description=(
+                    "Sort field: created_at, -created_at (default), view_count, or "
+                    "-view_count. Primary view_count ordering caps pagination at "
+                    "200 results without exposing view counts."
+                ),
+            ),
+        ],
+        responses={
+            200: StoryListSerializer(many=True),
+            404: OpenApiResponse(description="Invalid cursor"),
+        },
+    )
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
 
     @story_archive_schema
     def post(self, request, *args, **kwargs):
