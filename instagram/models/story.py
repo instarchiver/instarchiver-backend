@@ -5,6 +5,10 @@ from django.contrib.postgres.indexes import OpClass
 from django.core.files.base import ContentFile
 from django.db import models
 from django.db import transaction
+from django.db.models import Exists
+from django.db.models import OuterRef
+from django.db.models import Prefetch
+from django.db.models import Value
 from django.db.models.functions import Cast
 from django.utils import timezone
 from pgvector.django import HalfVectorField
@@ -13,9 +17,13 @@ from pgvector.django import VectorField
 
 from core.utils.openai import moderate_image_content
 from core.utils.openrouter import generate_image_embedding
+from instagram.constants import DETAIL_USER_DEFERRED
+from instagram.constants import LIST_USER_DEFERRED
+from instagram.constants import STORY_FIELDS
 from instagram.misc import get_user_story_upload_location
 from instagram.models.mixins import InstagramModerationMixin
 from instagram.models.mixins import ViewCountMixin
+from instagram.models.user import User
 from instagram.utils import download_file_from_url
 from instagram.utils import extract_video_frame
 from instagram.utils import parse_raw_post_created_at
@@ -84,6 +92,30 @@ class Story(InstagramModerationMixin, ViewCountMixin):
         return f"{self.user.username} - {self.story_id}"
 
     @classmethod
+    def _prefetched_users(cls, deferred_fields):
+        """Return Instagram users annotated with has_stories and has_history."""
+        return User.objects.annotate(
+            has_stories=Value(value=True),
+            has_history=Exists(
+                User.history.model.objects.filter(uuid=OuterRef("pk")),
+            ),
+        ).defer(*deferred_fields)
+
+    @classmethod
+    def list_queryset(cls):
+        """Return a Story queryset with only list columns and prefetched users."""
+        return cls.objects.only(*STORY_FIELDS).prefetch_related(
+            Prefetch("user", queryset=cls._prefetched_users(LIST_USER_DEFERRED)),
+        )
+
+    @classmethod
+    def detail_queryset(cls):
+        """Return a Story queryset with only detail columns and prefetched users."""
+        return cls.objects.only(*STORY_FIELDS).prefetch_related(
+            Prefetch("user", queryset=cls._prefetched_users(DETAIL_USER_DEFERRED)),
+        )
+
+    @classmethod
     def archive_from_instagram_raw(cls, raw_data):
         """Save a story and its owner from a raw extension payload.
 
@@ -97,8 +129,6 @@ class Story(InstagramModerationMixin, ViewCountMixin):
         Returns:
             tuple: (Story, created) where created is True when a new story was saved.
         """
-        from instagram.models.user import User  # noqa: PLC0415
-
         item = raw_data["media"][0]
         is_video = item["mediaType"] == "video"
         media_url = item["videoUrl"] if is_video else item["imageUrl"]

@@ -2,17 +2,11 @@ import hashlib
 
 from django.core.cache import cache
 from django.core.files.storage import default_storage
-from django.db.models import Exists
-from django.db.models import OuterRef
-from django.db.models import Prefetch
-from django.db.models import Value
 from rest_framework.permissions import AllowAny
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from instagram.constants import LIST_USER_DEFERRED
-from instagram.constants import STORY_FIELDS
 from instagram.models import Post
 from instagram.models import Story
 from instagram.models.user import User as InstagramUser
@@ -34,21 +28,6 @@ def _get_cache_key(request):
     return f"{CACHE_KEY}_{md5_hash}"
 
 
-def _get_popular_stories():
-    """Return the most viewed stories with lean user prefetching."""
-    users = InstagramUser.objects.annotate(
-        has_stories=Value(value=True),
-        has_history=Exists(
-            InstagramUser.history.model.objects.filter(uuid=OuterRef("pk")),
-        ),
-    ).defer(*LIST_USER_DEFERRED)
-    return (
-        Story.objects.only(*STORY_FIELDS)
-        .prefetch_related(Prefetch("user", queryset=users))
-        .order_by("-view_count", "-created_at", "-pk")[:POPULAR_LIMIT]
-    )
-
-
 class InstagramStatisticView(APIView):
     authentication_classes = []
     permission_classes = [AllowAny]
@@ -66,7 +45,9 @@ class InstagramStatisticView(APIView):
 
         popular_stories = (
             StoryListSerializer(
-                _get_popular_stories(),
+                Story.list_queryset().order_by("-view_count", "-created_at", "-pk")[
+                    :POPULAR_LIMIT
+                ],
                 many=True,
                 context={"request": request},
             ).data

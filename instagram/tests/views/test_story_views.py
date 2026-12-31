@@ -1467,7 +1467,12 @@ class StoryQueryColumnsTest(TestCase):
         assert story_selects
         assert user_selects
         for sql in story_selects:
-            for column in ("embedding", "raw_api_data", "moderation_result"):
+            for column in (
+                "embedding",
+                "raw_api_data",
+                "moderation_result",
+                "view_count",
+            ):
                 assert f'"{column}"' not in sql
         for sql in user_selects:
             assert '"raw_api_data"' not in sql

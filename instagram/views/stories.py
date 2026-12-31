@@ -1,9 +1,6 @@
 import logging
 from datetime import timedelta
 
-from django.db.models import Exists
-from django.db.models import OuterRef
-from django.db.models import Prefetch
 from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
@@ -24,11 +21,7 @@ from archive_requests.models import StoryArchiveRequest
 from archive_requests.tasks import process_story_archive_request
 from core.utils.view_tracking import get_client_ip
 from core.utils.view_tracking import should_count_view
-from instagram.constants import DETAIL_USER_DEFERRED
-from instagram.constants import LIST_USER_DEFERRED
-from instagram.constants import STORY_FIELDS
 from instagram.models import Story
-from instagram.models import User as InstagramUser
 from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
 from instagram.schemas import story_archive_schema
@@ -39,20 +32,6 @@ from instagram.tasks.story import increment_story_view_count
 from instagram.views.mixins import CachedListMixin
 
 logger = logging.getLogger(__name__)
-
-
-def _annotated_users():
-    """Instagram users annotated with has_stories and has_history.
-
-    Returns:
-        QuerySet: InstagramUser queryset for prefetching story.user
-    """
-    return InstagramUser.objects.annotate(
-        has_stories=Exists(Story.objects.filter(user=OuterRef("pk"))),
-        has_history=Exists(
-            InstagramUser.history.model.objects.filter(uuid=OuterRef("pk")),
-        ),
-    )
 
 
 class StoryListView(CachedListMixin, ListCreateAPIView):
@@ -67,12 +46,7 @@ class StoryListView(CachedListMixin, ListCreateAPIView):
     filterset_fields = ["user"]
 
     def get_queryset(self):
-        users = _annotated_users().defer(*LIST_USER_DEFERRED)
-        return (
-            Story.objects.only(*STORY_FIELDS)
-            .prefetch_related(Prefetch("user", queryset=users))
-            .order_by("-created_at")
-        )
+        return Story.list_queryset().order_by("-created_at")
 
     def get_serializer_class(self):
         """Use CreateStorySerializer for POST and StoryListSerializer for GET."""
@@ -147,10 +121,7 @@ class StoryDetailView(RetrieveAPIView):
     lookup_field = "story_id"
 
     def get_queryset(self):
-        users = _annotated_users().defer(*DETAIL_USER_DEFERRED)
-        return Story.objects.only(*STORY_FIELDS).prefetch_related(
-            Prefetch("user", queryset=users),
-        )
+        return Story.detail_queryset()
 
     def retrieve(self, request, *args, **kwargs):
         response = super().retrieve(request, *args, **kwargs)
@@ -192,15 +163,13 @@ class StorySimilarView(ListAPIView):
         if embedding is None:
             return Story.objects.none()
 
-        users = _annotated_users().defer(*LIST_USER_DEFERRED)
         distance = L2Distance(
             Cast("embedding", HalfVectorField(dimensions=1536)),
             embedding,
         )
         return (
-            Story.objects.filter(embedding__isnull=False)
+            Story.list_queryset()
+            .filter(embedding__isnull=False)
             .exclude(story_id=story_id)
-            .only(*STORY_FIELDS)
-            .prefetch_related(Prefetch("user", queryset=users))
             .order_by(distance, "story_id")
         )
