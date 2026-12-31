@@ -215,7 +215,7 @@ class InstagramStatisticViewTest(TestCase):
         with CaptureQueriesContext(connection) as hit_ctx:
             second_response = self.client.get(
                 f"{self.url}?_=1",
-                HTTP_AUTHORIZATION="Bearer invalid-token",
+                headers={"authorization": "Bearer invalid-token"},
             )
 
         assert second_response.status_code == status.HTTP_200_OK
@@ -235,10 +235,13 @@ class InstagramStatisticViewTest(TestCase):
         PostMediaFactory(post=post, media="posts/cache.mp4")
 
         with override_settings(ALLOWED_HOSTS=["testserver", "other.example"]):
-            first_abs = self.client.get(self.url, HTTP_HOST="testserver")
+            first_abs = self.client.get(self.url, headers={"host": "testserver"})
             assert first_abs.status_code == status.HTTP_200_OK
             with CaptureQueriesContext(connection) as abs_hit_ctx:
-                second_abs = self.client.get(self.url, HTTP_HOST="other.example")
+                second_abs = self.client.get(
+                    self.url,
+                    headers={"host": "other.example"},
+                )
 
             assert second_abs.status_code == status.HTTP_200_OK
             assert len(abs_hit_ctx.captured_queries) == 0
@@ -250,10 +253,13 @@ class InstagramStatisticViewTest(TestCase):
             ALLOWED_HOSTS=["testserver", "other.example"],
             MEDIA_URL="/media/",
         ):
-            first_rel = self.client.get(self.url, HTTP_HOST="testserver")
+            first_rel = self.client.get(self.url, headers={"host": "testserver"})
             assert first_rel.status_code == status.HTTP_200_OK
             with CaptureQueriesContext(connection) as rel_miss_ctx:
-                second_rel = self.client.get(self.url, HTTP_HOST="other.example")
+                second_rel = self.client.get(
+                    self.url,
+                    headers={"host": "other.example"},
+                )
 
             assert second_rel.status_code == status.HTTP_200_OK
             assert len(rel_miss_ctx.captured_queries) == COLD_QUERY_COUNT
