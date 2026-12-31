@@ -32,13 +32,11 @@ from instagram.models import User as InstagramUser
 from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
 from instagram.schemas import story_archive_schema
-from instagram.schemas import story_list_schema
 from instagram.serializers.stories import CreateStorySerializer
 from instagram.serializers.stories import StoryDetailSerializer
 from instagram.serializers.stories import StoryListSerializer
 from instagram.tasks.story import increment_story_view_count
 from instagram.views.mixins import CachedListMixin
-from instagram.views.mixins import build_canonical_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -59,33 +57,21 @@ def _annotated_users():
 
 class StoryListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "story_list"
-    cache_query_params = ("page_size", "cursor", "search", "user", "ordering")
     serializer_class = StoryListSerializer
     pagination_class = StoryCursorPagination
     permission_classes = [IsAuthenticatedOrReadOnly]
     MAX_STORY_ARCHIVES_PER_DAY = 1000
 
-    filter_backends = [
-        filters.SearchFilter,
-        DjangoFilterBackend,
-        filters.OrderingFilter,
-    ]
+    filter_backends = [filters.SearchFilter, DjangoFilterBackend]
     search_fields = ["user__username", "user__full_name", "user__biography"]
     filterset_fields = ["user"]
-    ordering_fields = ["created_at", "view_count"]
-    ordering = "-created_at"
-
-    def get_cache_key(self, request):
-        return build_canonical_cache_key(
-            self.cache_prefix,
-            request,
-            self.cache_query_params,
-        )
 
     def get_queryset(self):
         users = _annotated_users().defer(*LIST_USER_DEFERRED)
-        return Story.objects.only(*STORY_FIELDS).prefetch_related(
-            Prefetch("user", queryset=users),
+        return (
+            Story.objects.only(*STORY_FIELDS)
+            .prefetch_related(Prefetch("user", queryset=users))
+            .order_by("-created_at")
         )
 
     def get_serializer_class(self):
@@ -93,10 +79,6 @@ class StoryListView(CachedListMixin, ListCreateAPIView):
         if self.request.method == "POST":
             return CreateStorySerializer
         return StoryListSerializer
-
-    @story_list_schema
-    def get(self, request, *args, **kwargs):
-        return super().get(request, *args, **kwargs)
 
     @story_archive_schema
     def post(self, request, *args, **kwargs):

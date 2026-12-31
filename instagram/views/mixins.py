@@ -22,29 +22,6 @@ def build_cache_key(prefix: str, request) -> str:
     return f"{prefix}_{md5_hash}"
 
 
-def build_canonical_cache_key(prefix, request, allowed_params):
-    """Build a cache key using only recognized query params.
-
-    Ignores unknown parameters so arbitrary keys cannot bypass the cache.
-
-    Args:
-        prefix: Short key prefix naming the endpoint.
-        request: Incoming DRF request.
-        allowed_params: Query parameter names included in the key.
-
-    Returns:
-        Cache key string scoped by scheme, host, path, and allowed params.
-    """
-    params = sorted(
-        (key, request.query_params.getlist(key))
-        for key in allowed_params
-        if key in request.query_params
-    )
-    key_source = json.dumps([request.build_absolute_uri(request.path), params])
-    md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
-    return f"{prefix}_{md5_hash}"
-
-
 class CachedListMixin:
     """Cache 200 list responses per scheme, host, and query params.
 

@@ -1,10 +1,7 @@
 import hashlib
 import json
-from base64 import b64decode
 from base64 import urlsafe_b64encode
-from datetime import timedelta
 from unittest.mock import patch
-from urllib import parse
 
 from django.core.cache import cache
 from django.db import connection
@@ -15,7 +12,6 @@ from django.test import TransactionTestCase
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
-from django.utils import timezone
 from pgvector.django import HalfVectorField
 from pgvector.django import HnswIndex
 from pgvector.django import L2Distance
@@ -24,7 +20,6 @@ from rest_framework.test import APIClient
 
 from instagram.models import Story
 from instagram.paginations import SimilarCursorPagination
-from instagram.paginations import StoryCursorPagination
 from instagram.tests.factories import InstagramUserFactory
 from instagram.tests.factories import StoryFactory
 
@@ -483,11 +478,8 @@ class StoryListViewTest(TestCase):
         assert response.data["next"] is not None
 
     def _make_cache_key(self, params: dict) -> str:
-        """Helper to replicate build_canonical_cache_key for StoryListView."""
-        normalized = sorted(
-            (k, v if isinstance(v, list) else [str(v)]) for k, v in params.items()
-        )
-        key_source = json.dumps([f"http://testserver{self.url}", normalized])
+        """Helper to replicate the cache key logic from CachedListMixin."""
+        key_source = json.dumps(["http://testserver/", sorted(params.items())])
         md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
         return "story_list_" + md5_hash
 
@@ -1564,248 +1556,3 @@ class SimilarCursorPaginationTransactionTest(TransactionTestCase):
         finally:
             with connection.cursor() as cursor:
                 cursor.execute("RESET hnsw.iterative_scan")
-
-
-class StoryViewCountOrderingTest(TestCase):
-    """Tests for view_count ordering on StoryListView."""
-
-    def setUp(self):
-        cache.clear()
-        self.client = APIClient()
-        self.url = reverse("instagram:story_list")
-
-    def _decode_raw_cursor(self, url):
-        cursor = parse.parse_qs(parse.urlparse(url).query)["cursor"][0]
-        padded = cursor + ("=" * (-len(cursor) % 4))
-        return b64decode(padded.encode("ascii"), altchars=b"-_").decode("ascii")
-
-    def _set_created_at(self, story, value):
-        Story.objects.filter(pk=story.pk).update(created_at=value)
-        story.refresh_from_db(fields=["created_at"])
-
-    def test_ordering_desc_and_asc_with_tiebreakers(self):
-        """Primary view_count ordering uses created_at then pk as tie-breakers."""
-        now = timezone.now()
-        older = StoryFactory(story_id="aaa", view_count=5)
-        newer_low = StoryFactory(story_id="bbb", view_count=5)
-        newer_high = StoryFactory(story_id="ccc", view_count=5)
-        top = StoryFactory(story_id="ddd", view_count=42)
-        zero = StoryFactory(story_id="eee", view_count=0)
-
-        self._set_created_at(older, now - timedelta(days=1))
-        self._set_created_at(newer_low, now)
-        self._set_created_at(newer_high, now)
-        self._set_created_at(top, now - timedelta(days=5))
-        self._set_created_at(zero, now)
-
-        resp_desc = self.client.get(self.url, {"ordering": "-view_count"})
-        assert resp_desc.status_code == status.HTTP_200_OK
-        assert [s["story_id"] for s in resp_desc.data["results"]] == [
-            top.story_id,
-            newer_high.story_id,
-            newer_low.story_id,
-            older.story_id,
-            zero.story_id,
-        ]
-        assert all("view_count" not in s for s in resp_desc.data["results"])
-
-        cache.clear()
-        resp_asc = self.client.get(self.url, {"ordering": "view_count"})
-        assert resp_asc.status_code == status.HTTP_200_OK
-        assert [s["story_id"] for s in resp_asc.data["results"]] == [
-            zero.story_id,
-            older.story_id,
-            newer_low.story_id,
-            newer_high.story_id,
-            top.story_id,
-        ]
-
-    def test_all_zero_view_count_and_empty_db(self):
-        """Handles empty tables and all-zero view counts cleanly."""
-        empty_resp = self.client.get(self.url, {"ordering": "-view_count"})
-        assert empty_resp.status_code == status.HTTP_200_OK
-        assert empty_resp.data["results"] == []
-        assert empty_resp.data["next"] is None
-        assert empty_resp.data["previous"] is None
-
-        cache.clear()
-        now = timezone.now()
-        older = StoryFactory(view_count=0)
-        newer = StoryFactory(view_count=0)
-        self._set_created_at(older, now - timedelta(hours=2))
-        self._set_created_at(newer, now)
-
-        resp = self.client.get(self.url, {"ordering": "-view_count"})
-        assert [s["story_id"] for s in resp.data["results"]] == [
-            newer.story_id,
-            older.story_id,
-        ]
-
-    def test_invalid_and_compound_ordering_edge_cases(self):
-        """Handles whitespace, invalid tokens, duplicates, and secondary view_count."""
-        s_low = StoryFactory(view_count=1)
-        s_high = StoryFactory(view_count=9)
-
-        for raw_ordering in (
-            " -view_count ",
-            "-view_count,invalid",
-            "-view_count,created_at",
-        ):
-            cache.clear()
-            resp = self.client.get(self.url, {"ordering": raw_ordering})
-            assert resp.status_code == status.HTTP_200_OK
-            assert [s["story_id"] for s in resp.data["results"]] == [
-                s_high.story_id,
-                s_low.story_id,
-            ]
-
-        # Secondary view_count keeps standard keyset cursor mode.
-        cache.clear()
-        resp_secondary = self.client.get(
-            self.url,
-            {"ordering": "-created_at,-view_count", "page_size": 1},
-        )
-        assert resp_secondary.status_code == status.HTTP_200_OK
-        raw_cursor = self._decode_raw_cursor(resp_secondary.data["next"])
-        assert not raw_cursor.startswith("vo=")
-
-    def test_pagination_navigation_cap_and_empty_page_after_delete(self):
-        """Traverses opaque vo= cursors, enforces cap, and returns 200 after delete."""
-        stories = [StoryFactory(view_count=i) for i in range(5)]
-        expected_ids = [s.story_id for s in reversed(stories)]
-
-        page1 = self.client.get(self.url, {"ordering": "-view_count", "page_size": 2})
-        assert page1.status_code == status.HTTP_200_OK
-        assert page1.data["previous"] is None
-        assert [s["story_id"] for s in page1.data["results"]] == expected_ids[:2]
-        assert self._decode_raw_cursor(page1.data["next"]) == "vo=2"
-
-        page2 = self.client.get(page1.data["next"])
-        assert page2.status_code == status.HTTP_200_OK
-        assert [s["story_id"] for s in page2.data["results"]] == expected_ids[2:4]
-        assert "cursor=" not in page2.data["previous"]
-
-        page3 = self.client.get(page2.data["next"])
-        assert page3.status_code == status.HTTP_200_OK
-        assert [s["story_id"] for s in page3.data["results"]] == expected_ids[4:]
-        assert page3.data["next"] is None
-        assert self._decode_raw_cursor(page3.data["previous"]) == "vo=2"
-
-        # Deleting remaining rows before following a valid next link yields 200 empty.
-        cache.clear()
-        next_url = page2.data["next"]
-        Story.objects.filter(story_id=expected_ids[4]).delete()
-        deleted_resp = self.client.get(next_url)
-        assert deleted_resp.status_code == status.HTTP_200_OK
-        assert deleted_resp.data["results"] == []
-        assert deleted_resp.data["next"] is None
-        assert deleted_resp.data["previous"] is not None
-
-        cap = StoryCursorPagination.view_count_max_results
-        at_cap = (
-            urlsafe_b64encode(f"vo={cap}".encode("ascii")).rstrip(b"=").decode("ascii")
-        )
-        resp_cap = self.client.get(
-            self.url,
-            {"ordering": "-view_count", "cursor": at_cap},
-        )
-        assert resp_cap.status_code == status.HTTP_404_NOT_FOUND
-
-        for bad in ("not-base64!!!", "dm89NQ==", "dm89MA", "dm89LTE"):
-            resp_bad = self.client.get(
-                self.url,
-                {"ordering": "-view_count", "cursor": bad},
-            )
-            assert resp_bad.status_code == status.HTTP_404_NOT_FOUND
-
-    def test_cross_mode_cursor_rejection(self):
-        """Rejects vo= cursors on default mode and DRF cursors on view_count mode."""
-        StoryFactory.create_batch(3)
-        vo_5 = urlsafe_b64encode(b"vo=5").rstrip(b"=").decode("ascii")
-        vo_123 = urlsafe_b64encode(b"vo=123").decode("ascii")
-        drf_o5 = urlsafe_b64encode(b"o=5").rstrip(b"=").decode("ascii")
-        drf_p = urlsafe_b64encode(b"p=10").decode("ascii")
-
-        for token in (vo_5, vo_123):
-            resp = self.client.get(self.url, {"cursor": token})
-            assert resp.status_code == status.HTTP_404_NOT_FOUND
-
-        for token in (drf_o5, drf_p):
-            resp = self.client.get(
-                self.url,
-                {"ordering": "-view_count", "cursor": token},
-            )
-            assert resp.status_code == status.HTTP_404_NOT_FOUND
-
-    def test_combined_with_filters_and_search(self):
-        """Combines view_count ordering with user and search filters."""
-        user = InstagramUserFactory(username="popularstoryuser")
-        other = InstagramUserFactory(username="otherstoryuser")
-        StoryFactory(user=other, view_count=99)
-        low = StoryFactory(user=user, view_count=2)
-        high = StoryFactory(user=user, view_count=8)
-
-        resp = self.client.get(
-            self.url,
-            {
-                "ordering": "-view_count",
-                "user": str(user.uuid),
-                "search": "popularstoryuser",
-            },
-        )
-        assert resp.status_code == status.HTTP_200_OK
-        assert [s["story_id"] for s in resp.data["results"]] == [
-            high.story_id,
-            low.story_id,
-        ]
-
-    def test_query_omits_view_count_from_select_and_avoids_n_plus_one(self):
-        """Story list keeps view_count out of SELECT and skips heavy columns."""
-        user = InstagramUserFactory(raw_api_data={"big": "data"})
-        StoryFactory(
-            user=user,
-            view_count=12,
-            raw_api_data={"a": 1},
-            moderation_result={"flagged": False},
-            embedding=[0.1] * 1536,
-        )
-        StoryFactory(user=user, view_count=4)
-
-        with CaptureQueriesContext(connection) as ctx:
-            resp = self.client.get(self.url, {"ordering": "-view_count"})
-
-        assert resp.status_code == status.HTTP_200_OK
-        expected_queries = 2
-        assert len(ctx.captured_queries) == expected_queries
-        for query in ctx.captured_queries:
-            select_clause = query["sql"].split(" FROM ", 1)[0]
-            assert '"view_count"' not in select_clause
-            for col in ('"embedding"', '"raw_api_data"', '"moderation_result"'):
-                assert col not in query["sql"]
-
-    def test_canonical_cache_key_ignores_unknown_params(self):
-        """Ignores unknown params when caching view_count ordering."""
-        StoryFactory(view_count=3)
-
-        resp1 = self.client.get(
-            self.url,
-            {"ordering": "-view_count,invalid", "_": "1"},
-        )
-        assert resp1.status_code == status.HTTP_200_OK
-
-        with CaptureQueriesContext(connection) as ctx:
-            resp2 = self.client.get(
-                self.url,
-                {"ordering": "-view_count,invalid", "_": "2"},
-            )
-        assert resp2.status_code == status.HTTP_200_OK
-        assert len(ctx.captured_queries) == 0
-
-    def test_openapi_schema_documents_ordering(self):
-        """GET /schema/ documents ordering param on /instagram/stories/."""
-        schema_resp = self.client.get(reverse("api-schema"), {"format": "json"})
-        assert schema_resp.status_code == status.HTTP_200_OK
-        schema = schema_resp.json()
-        params = schema["paths"]["/instagram/stories/"]["get"]["parameters"]
-        ordering_param = next(p for p in params if p["name"] == "ordering")
-        assert "view_count" in ordering_param["description"]

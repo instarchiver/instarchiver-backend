@@ -1,5 +1,3 @@
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from drf_spectacular.utils import inline_serializer
@@ -67,44 +65,25 @@ story_archive_schema = extend_schema(
 )
 
 
-post_list_schema = extend_schema(
-    parameters=[
-        OpenApiParameter(
-            name="ordering",
-            type=OpenApiTypes.STR,
-            location=OpenApiParameter.QUERY,
-            required=False,
-            description=(
-                "Sort field: created_at, -created_at, updated_at, -updated_at, "
-                "post_created_at, -post_created_at (default), view_count, or "
-                "-view_count. Primary view_count ordering caps pagination at "
-                "200 results without exposing view counts."
-            ),
-        ),
-    ],
+statistic_schema = extend_schema(
+    summary="Get archive statistics and popular content",
+    description=(
+        "Return archive totals along with the 20 most viewed stories and posts. "
+        "Results are cached for 30 minutes and never include view counts."
+    ),
     responses={
-        200: PostListSerializer(many=True),
-        404: OpenApiResponse(description="Invalid cursor"),
-    },
-)
-
-
-story_list_schema = extend_schema(
-    parameters=[
-        OpenApiParameter(
-            name="ordering",
-            type=OpenApiTypes.STR,
-            location=OpenApiParameter.QUERY,
-            required=False,
-            description=(
-                "Sort field: created_at, -created_at (default), view_count, or "
-                "-view_count. Primary view_count ordering caps pagination at "
-                "200 results without exposing view counts."
+        200: OpenApiResponse(
+            response=inline_serializer(
+                name="InstagramStatistic",
+                fields={
+                    "total_users": serializers.IntegerField(),
+                    "total_stories": serializers.IntegerField(),
+                    "total_posts": serializers.IntegerField(),
+                    "popular_stories": StoryListSerializer(many=True),
+                    "popular_posts": PostListSerializer(many=True),
+                },
             ),
+            description="Archive totals and popular stories and posts",
         ),
-    ],
-    responses={
-        200: StoryListSerializer(many=True),
-        404: OpenApiResponse(description="Invalid cursor"),
     },
 )

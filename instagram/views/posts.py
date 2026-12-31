@@ -28,28 +28,18 @@ from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
 from instagram.paginations import SimilarCursorPagination
 from instagram.schemas import post_archive_schema
-from instagram.schemas import post_list_schema
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
 from instagram.tasks.post import increment_post_view_count
 from instagram.views.mixins import CachedListMixin
 from instagram.views.mixins import build_cache_key
-from instagram.views.mixins import build_canonical_cache_key
 
 logger = logging.getLogger(__name__)
 
 
 class PostListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "post_list"
-    cache_query_params = (
-        "page_size",
-        "cursor",
-        "search",
-        "user",
-        "variant",
-        "ordering",
-    )
     queryset = Post.objects.all().order_by("-created_at")
     serializer_class = PostListSerializer
     pagination_class = PostCursorPagination
@@ -63,7 +53,7 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     ]
     search_fields = ["user__username", "user__full_name", "user__biography", "caption"]
     filterset_fields = ["user", "variant"]
-    ordering_fields = ["created_at", "updated_at", "post_created_at", "view_count"]
+    ordering_fields = ["created_at", "updated_at", "post_created_at"]
     ordering = "-post_created_at"
 
     def get_serializer_class(self):
@@ -73,18 +63,10 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         return PostListSerializer
 
     def get_cache_key(self, request):
-        return build_canonical_cache_key(
-            self.cache_prefix,
-            request,
-            self.cache_query_params,
-        )
+        return build_cache_key(self.cache_prefix, request)
 
     def get_queryset(self):
         return Post.list_queryset()
-
-    @post_list_schema
-    def get(self, request, *args, **kwargs):
-        return super().get(request, *args, **kwargs)
 
     @post_archive_schema
     def post(self, request, *args, **kwargs):

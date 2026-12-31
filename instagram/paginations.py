@@ -1,6 +1,5 @@
 from base64 import b64decode
 from base64 import urlsafe_b64encode
-from urllib import parse
 
 from django.db import connections
 from django.db import transaction
@@ -10,166 +9,6 @@ from rest_framework.exceptions import NotFound
 from rest_framework.pagination import CursorPagination
 from rest_framework.utils.urls import remove_query_param
 from rest_framework.utils.urls import replace_query_param
-
-ALLOWED_DRF_CURSOR_KEYS = frozenset({"o", "r", "p"})
-
-
-def _decode_offset_cursor(
-    request,
-    query_param,
-    prefix,
-    max_results,
-    invalid_message,
-):
-    encoded = request.query_params.get(query_param)
-    if encoded in (None, ""):
-        return 0
-    if "=" in encoded:
-        raise NotFound(invalid_message)
-
-    try:
-        padded = encoded + ("=" * (-len(encoded) % 4))
-        raw = b64decode(
-            padded.encode("ascii"),
-            altchars=b"-_",
-            validate=True,
-        ).decode("ascii")
-    except (TypeError, ValueError) as exc:
-        raise NotFound(invalid_message) from exc
-
-    if not raw.startswith(prefix):
-        raise NotFound(invalid_message)
-    raw_offset = raw[len(prefix) :]
-    if not raw_offset or not raw_offset.isdigit() or raw_offset.startswith("0"):
-        raise NotFound(invalid_message)
-    offset = int(raw_offset)
-    if offset >= max_results:
-        raise NotFound(invalid_message)
-    return offset
-
-
-def _encode_offset_cursor(request, query_param, prefix, offset):
-    encoded = (
-        urlsafe_b64encode(f"{prefix}{offset}".encode("ascii"))
-        .rstrip(b"=")
-        .decode("ascii")
-    )
-    return replace_query_param(request.build_absolute_uri(), query_param, encoded)
-
-
-class ViewCountAwareCursorPagination(CursorPagination):
-    """Cursor pagination that switches to opaque offset cursors for view_count sorting.
-
-    Avoids exposing view_count values in cursor tokens and avoids deferred
-    attribute lookups when view_count is omitted from SELECT.
-    """
-
-    _using_offset_cursor = False
-    view_count_cursor_prefix = "vo="
-    view_count_max_results = 200
-    view_count_tiebreaker = "created_at"
-
-    def _build_view_count_ordering(self, ordering):
-        seen = set()
-        result = []
-        for field in ordering:
-            name = field.lstrip("-")
-            if name not in seen:
-                seen.add(name)
-                result.append(field)
-
-        direction = "-" if ordering[0].startswith("-") else ""
-        if self.view_count_tiebreaker not in seen:
-            result.append(f"{direction}{self.view_count_tiebreaker}")
-        if "pk" not in seen:
-            result.append(f"{direction}pk")
-        return tuple(result)
-
-    def decode_cursor(self, request):
-        """Reject unknown cursor keys so view-count cursors cannot cross modes."""
-        encoded = request.query_params.get(self.cursor_query_param)
-        if encoded:
-            try:
-                querystring = b64decode(encoded.encode("ascii")).decode("ascii")
-                tokens = parse.parse_qs(querystring, keep_blank_values=True)
-            except (TypeError, ValueError) as exc:
-                raise NotFound(self.invalid_cursor_message) from exc
-            if set(tokens.keys()) - ALLOWED_DRF_CURSOR_KEYS:
-                raise NotFound(self.invalid_cursor_message)
-        return super().decode_cursor(request)
-
-    def paginate_queryset(self, queryset, request, view=None):
-        """Use capped opaque offset cursors when view_count is the primary sort."""
-        ordering = self.get_ordering(request, queryset, view)
-        if not ordering or ordering[0].lstrip("-") != "view_count":
-            self._using_offset_cursor = False
-            return super().paginate_queryset(queryset, request, view=view)
-
-        self._using_offset_cursor = True
-        self.request = request
-        page_size = self.get_page_size(request)
-        if not page_size:
-            return None
-
-        offset = _decode_offset_cursor(
-            request,
-            self.cursor_query_param,
-            self.view_count_cursor_prefix,
-            self.view_count_max_results,
-            self.invalid_cursor_message,
-        )
-        deterministic_ordering = self._build_view_count_ordering(ordering)
-        self.ordering = deterministic_ordering
-        ordered_qs = queryset.order_by(*deterministic_ordering)
-
-        remaining = self.view_count_max_results - offset
-        can_have_next = remaining > page_size
-        fetch_limit = page_size + 1 if can_have_next else remaining
-
-        items = list(ordered_qs[offset : offset + fetch_limit])
-        has_more = can_have_next and len(items) > page_size
-        page_items = items[:page_size]
-
-        self.page_size = page_size
-        self.offset = offset
-        self.has_next = has_more
-        self.has_previous = offset > 0
-        self.page = page_items
-        if (self.has_previous or self.has_next) and self.template is not None:
-            self.display_page_controls = True
-        return page_items
-
-    def get_next_link(self):
-        """Return next cursor link using vo= offsets in view_count mode."""
-        if not self._using_offset_cursor:
-            return super().get_next_link()
-        if not self.has_next or self.page_size is None:
-            return None
-        return _encode_offset_cursor(
-            self.request,
-            self.cursor_query_param,
-            self.view_count_cursor_prefix,
-            self.offset + self.page_size,
-        )
-
-    def get_previous_link(self):
-        """Return previous cursor link using vo= offsets in view_count mode."""
-        if not self._using_offset_cursor:
-            return super().get_previous_link()
-        if not self.has_previous or self.page_size is None:
-            return None
-        prev_offset = max(0, self.offset - self.page_size)
-        if prev_offset == 0:
-            return remove_query_param(
-                self.request.build_absolute_uri(),
-                self.cursor_query_param,
-            )
-        return _encode_offset_cursor(
-            self.request,
-            self.cursor_query_param,
-            self.view_count_cursor_prefix,
-            prev_offset,
-        )
 
 
 class InstagramUserCursorPagination(CursorPagination):
@@ -185,7 +24,7 @@ class InstagramUserCursorPagination(CursorPagination):
     cursor_query_param = "cursor"
 
 
-class StoryCursorPagination(ViewCountAwareCursorPagination):
+class StoryCursorPagination(CursorPagination):
     """
     Cursor pagination for Story list.
     Orders by created_at (descending) for most recent stories first.
@@ -196,7 +35,6 @@ class StoryCursorPagination(ViewCountAwareCursorPagination):
     max_page_size = 100
     ordering = "-created_at"  # Most recent stories first
     cursor_query_param = "cursor"
-    view_count_tiebreaker = "created_at"
 
 
 class InstagramUserHistoryCursorPagination(CursorPagination):
@@ -212,7 +50,7 @@ class InstagramUserHistoryCursorPagination(CursorPagination):
     cursor_query_param = "cursor"
 
 
-class PostCursorPagination(ViewCountAwareCursorPagination):
+class PostCursorPagination(CursorPagination):
     """
     Cursor pagination for Post list.
     Orders by created_at (descending) for most recent posts first.
@@ -223,7 +61,6 @@ class PostCursorPagination(ViewCountAwareCursorPagination):
     max_page_size = 100
     ordering = "-created_at"  # Most recent posts first
     cursor_query_param = "cursor"
-    view_count_tiebreaker = "post_created_at"
 
 
 class PostAISearchCursorPagination(CursorPagination):
@@ -285,20 +122,42 @@ class SimilarCursorPagination(CursorPagination):
         return items
 
     def _decode_offset(self, request) -> int:
-        return _decode_offset_cursor(
-            request,
-            self.cursor_query_param,
-            "o=",
-            self.max_results,
-            self.invalid_cursor_message,
-        )
+        encoded = request.query_params.get(self.cursor_query_param)
+        if encoded in (None, ""):
+            return 0
+        if "=" in encoded:
+            raise NotFound(self.invalid_cursor_message)
+
+        try:
+            padded = encoded + ("=" * (-len(encoded) % 4))
+            raw = b64decode(
+                padded.encode("ascii"),
+                altchars=b"-_",
+                validate=True,
+            ).decode("ascii")
+        except (TypeError, ValueError) as exc:
+            raise NotFound(self.invalid_cursor_message) from exc
+
+        if not raw.startswith("o="):
+            raise NotFound(self.invalid_cursor_message)
+        raw_offset = raw[2:]
+        if not raw_offset or not raw_offset.isdigit() or raw_offset.startswith("0"):
+            raise NotFound(self.invalid_cursor_message)
+        offset = int(raw_offset)
+        if offset >= self.max_results:
+            raise NotFound(self.invalid_cursor_message)
+        return offset
 
     def _encode_offset(self, offset: int) -> str:
-        return _encode_offset_cursor(
-            self.request,
+        encoded = (
+            urlsafe_b64encode(f"o={offset}".encode("ascii"))
+            .rstrip(b"=")
+            .decode("ascii")
+        )
+        return replace_query_param(
+            self.request.build_absolute_uri(),
             self.cursor_query_param,
-            "o=",
-            offset,
+            encoded,
         )
 
     def paginate_queryset(self, queryset, request, view=None):
