@@ -5,8 +5,6 @@ from django.core.cache import cache
 from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
@@ -30,6 +28,7 @@ from instagram.paginations import PostAISearchCursorPagination
 from instagram.paginations import PostCursorPagination
 from instagram.paginations import SimilarCursorPagination
 from instagram.schemas import post_archive_schema
+from instagram.schemas import post_list_schema
 from instagram.serializers.posts import CreatePostSerializer
 from instagram.serializers.posts import PostDetailSerializer
 from instagram.serializers.posts import PostListSerializer
@@ -43,7 +42,6 @@ logger = logging.getLogger(__name__)
 
 class PostListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "post_list"
-    view_count_cache_ttl = 300
     cache_query_params = (
         "page_size",
         "cursor",
@@ -81,11 +79,6 @@ class PostListView(CachedListMixin, ListCreateAPIView):
             self.cache_query_params,
         )
 
-    def get_cache_ttl(self, request) -> int:
-        if getattr(self.paginator, "_using_offset_cursor", False):
-            return self.view_count_cache_ttl
-        return self.cache_ttl
-
     def get_queryset(self):
         return Post.list_queryset()
 
@@ -94,26 +87,7 @@ class PostListView(CachedListMixin, ListCreateAPIView):
         by_id = {post.id: post for post in Post.list_queryset().filter(id__in=pks)}
         return [by_id[pk] for pk in pks if pk in by_id]
 
-    @extend_schema(
-        parameters=[
-            OpenApiParameter(
-                name="ordering",
-                type=OpenApiTypes.STR,
-                location=OpenApiParameter.QUERY,
-                required=False,
-                description=(
-                    "Sort field: created_at, -created_at, updated_at, -updated_at, "
-                    "post_created_at, -post_created_at (default), view_count, or "
-                    "-view_count. Primary view_count ordering caps pagination at "
-                    "200 results without exposing view counts."
-                ),
-            ),
-        ],
-        responses={
-            200: PostListSerializer(many=True),
-            404: OpenApiResponse(description="Invalid cursor"),
-        },
-    )
+    @post_list_schema
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
 

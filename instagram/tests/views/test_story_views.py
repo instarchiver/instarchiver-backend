@@ -1783,23 +1783,15 @@ class StoryViewCountOrderingTest(TestCase):
             for col in ('"embedding"', '"raw_api_data"', '"moderation_result"'):
                 assert col not in query["sql"]
 
-    def test_canonical_cache_key_and_dynamic_ttl(self):
-        """Ignores unknown params and caches view_count sorting for 300s vs 30s."""
+    def test_canonical_cache_key_ignores_unknown_params(self):
+        """Ignores unknown params when caching view_count ordering."""
         StoryFactory(view_count=3)
 
-        with patch("instagram.views.mixins.cache.set", wraps=cache.set) as mock_set:
-            resp_default = self.client.get(self.url, {"page_size": 5})
-            assert resp_default.status_code == status.HTTP_200_OK
-            assert mock_set.call_args.args[2] == 30  # noqa: PLR2004
-
-        cache.clear()
-        with patch("instagram.views.mixins.cache.set", wraps=cache.set) as mock_set:
-            resp1 = self.client.get(
-                self.url,
-                {"ordering": "-view_count,invalid", "_": "1"},
-            )
-            assert resp1.status_code == status.HTTP_200_OK
-            assert mock_set.call_args.args[2] == 300  # noqa: PLR2004
+        resp1 = self.client.get(
+            self.url,
+            {"ordering": "-view_count,invalid", "_": "1"},
+        )
+        assert resp1.status_code == status.HTTP_200_OK
 
         with CaptureQueriesContext(connection) as ctx:
             resp2 = self.client.get(

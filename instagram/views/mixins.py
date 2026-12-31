@@ -67,10 +67,6 @@ class CachedListMixin:
         md5_hash = hashlib.md5(key_source.encode(), usedforsecurity=False).hexdigest()
         return f"{self.cache_prefix}_{md5_hash}"
 
-    def get_cache_ttl(self, request) -> int:
-        """Return the cache TTL in seconds for this response."""
-        return self.cache_ttl
-
     def list(self, request, *args, **kwargs):
         cache_key = self.get_cache_key(request)
         cached_response = cache.get(cache_key)
@@ -79,5 +75,5 @@ class CachedListMixin:
 
         response = super().list(request, *args, **kwargs)
         if response.status_code == status.HTTP_200_OK:
-            cache.set(cache_key, response.data, self.get_cache_ttl(request))
+            cache.set(cache_key, response.data, self.cache_ttl)
         return response

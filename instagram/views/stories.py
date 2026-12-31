@@ -7,8 +7,6 @@ from django.db.models import Prefetch
 from django.db.models.functions import Cast
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import OpenApiResponse
 from drf_spectacular.utils import extend_schema
 from kombu.exceptions import OperationalError
@@ -34,6 +32,7 @@ from instagram.models import User as InstagramUser
 from instagram.paginations import SimilarCursorPagination
 from instagram.paginations import StoryCursorPagination
 from instagram.schemas import story_archive_schema
+from instagram.schemas import story_list_schema
 from instagram.serializers.stories import CreateStorySerializer
 from instagram.serializers.stories import StoryDetailSerializer
 from instagram.serializers.stories import StoryListSerializer
@@ -60,7 +59,6 @@ def _annotated_users():
 
 class StoryListView(CachedListMixin, ListCreateAPIView):
     cache_prefix = "story_list"
-    view_count_cache_ttl = 300
     cache_query_params = ("page_size", "cursor", "search", "user", "ordering")
     serializer_class = StoryListSerializer
     pagination_class = StoryCursorPagination
@@ -84,11 +82,6 @@ class StoryListView(CachedListMixin, ListCreateAPIView):
             self.cache_query_params,
         )
 
-    def get_cache_ttl(self, request) -> int:
-        if getattr(self.paginator, "_using_offset_cursor", False):
-            return self.view_count_cache_ttl
-        return self.cache_ttl
-
     def get_queryset(self):
         users = _annotated_users().defer(*LIST_USER_DEFERRED)
         return Story.objects.only(*STORY_FIELDS).prefetch_related(
@@ -101,25 +94,7 @@ class StoryListView(CachedListMixin, ListCreateAPIView):
             return CreateStorySerializer
         return StoryListSerializer
 
-    @extend_schema(
-        parameters=[
-            OpenApiParameter(
-                name="ordering",
-                type=OpenApiTypes.STR,
-                location=OpenApiParameter.QUERY,
-                required=False,
-                description=(
-                    "Sort field: created_at, -created_at (default), view_count, or "
-                    "-view_count. Primary view_count ordering caps pagination at "
-                    "200 results without exposing view counts."
-                ),
-            ),
-        ],
-        responses={
-            200: StoryListSerializer(many=True),
-            404: OpenApiResponse(description="Invalid cursor"),
-        },
-    )
+    @story_list_schema
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
 
