@@ -1574,12 +1574,12 @@ class StoryViewCountOrderingTest(TestCase):
         self.client = APIClient()
         self.url = reverse("instagram:story_list")
 
-    def _decode_raw_cursor(self, url: str) -> str:
+    def _decode_raw_cursor(self, url):
         cursor = parse.parse_qs(parse.urlparse(url).query)["cursor"][0]
         padded = cursor + ("=" * (-len(cursor) % 4))
         return b64decode(padded.encode("ascii"), altchars=b"-_").decode("ascii")
 
-    def _set_created_at(self, story: Story, value):
+    def _set_created_at(self, story, value):
         Story.objects.filter(pk=story.pk).update(created_at=value)
         story.refresh_from_db(fields=["created_at"])
 

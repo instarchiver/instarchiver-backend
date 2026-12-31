@@ -82,11 +82,6 @@ class PostListView(CachedListMixin, ListCreateAPIView):
     def get_queryset(self):
         return Post.list_queryset()
 
-    def hydrate_popular_page(self, pks: list[str]) -> list[Post]:
-        """Load lean list records for selected primary keys while preserving order."""
-        by_id = {post.id: post for post in Post.list_queryset().filter(id__in=pks)}
-        return [by_id[pk] for pk in pks if pk in by_id]
-
     @post_list_schema
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)

@@ -22,11 +22,7 @@ def build_cache_key(prefix: str, request) -> str:
     return f"{prefix}_{md5_hash}"
 
 
-def build_canonical_cache_key(
-    prefix: str,
-    request,
-    allowed_params: tuple[str, ...],
-) -> str:
+def build_canonical_cache_key(prefix, request, allowed_params):
     """Build a cache key using only recognized query params.
 
     Ignores unknown parameters so arbitrary keys cannot bypass the cache.

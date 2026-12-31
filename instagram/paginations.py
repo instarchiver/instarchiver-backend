@@ -16,11 +16,11 @@ ALLOWED_DRF_CURSOR_KEYS = frozenset({"o", "r", "p"})
 
 def _decode_offset_cursor(
     request,
-    query_param: str,
-    prefix: str,
-    max_results: int,
-    invalid_message: str,
-) -> int:
+    query_param,
+    prefix,
+    max_results,
+    invalid_message,
+):
     encoded = request.query_params.get(query_param)
     if encoded in (None, ""):
         return 0
@@ -48,12 +48,7 @@ def _decode_offset_cursor(
     return offset
 
 
-def _encode_offset_cursor(
-    request,
-    query_param: str,
-    prefix: str,
-    offset: int,
-) -> str:
+def _encode_offset_cursor(request, query_param, prefix, offset):
     encoded = (
         urlsafe_b64encode(f"{prefix}{offset}".encode("ascii"))
         .rstrip(b"=")
@@ -74,9 +69,9 @@ class ViewCountAwareCursorPagination(CursorPagination):
     view_count_max_results = 200
     view_count_tiebreaker = "created_at"
 
-    def _build_view_count_ordering(self, ordering: tuple[str, ...]) -> tuple[str, ...]:
-        seen: set[str] = set()
-        result: list[str] = []
+    def _build_view_count_ordering(self, ordering):
+        seen = set()
+        result = []
         for field in ordering:
             name = field.lstrip("-")
             if name not in seen:
@@ -131,21 +126,9 @@ class ViewCountAwareCursorPagination(CursorPagination):
         can_have_next = remaining > page_size
         fetch_limit = page_size + 1 if can_have_next else remaining
 
-        hydrate = getattr(view, "hydrate_popular_page", None)
-        if callable(hydrate):
-            # Clear select_related so the PK scan avoids joining unused tables.
-            pks = list(
-                ordered_qs.select_related(None).values_list("pk", flat=True)[
-                    offset : offset + fetch_limit
-                ],
-            )
-            has_more = can_have_next and len(pks) > page_size
-            page_pks = pks[:page_size]
-            page_items = hydrate(page_pks) if page_pks else []
-        else:
-            items = list(ordered_qs[offset : offset + fetch_limit])
-            has_more = can_have_next and len(items) > page_size
-            page_items = items[:page_size]
+        items = list(ordered_qs[offset : offset + fetch_limit])
+        has_more = can_have_next and len(items) > page_size
+        page_items = items[:page_size]
 
         self.page_size = page_size
         self.offset = offset

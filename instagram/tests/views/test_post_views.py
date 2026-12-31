@@ -1472,7 +1472,7 @@ class PostViewCountOrderingTest(TestCase):
         self.client = APIClient()
         self.url = reverse("instagram:post_list")
 
-    def _decode_raw_cursor(self, url: str) -> str:
+    def _decode_raw_cursor(self, url):
         cursor = parse.parse_qs(parse.urlparse(url).query)["cursor"][0]
         padded = cursor + ("=" * (-len(cursor) % 4))
         return b64decode(padded.encode("ascii"), altchars=b"-_").decode("ascii")
@@ -1666,8 +1666,8 @@ class PostViewCountOrderingTest(TestCase):
         assert resp.status_code == status.HTTP_200_OK
         assert [p["id"] for p in resp.data["results"]] == [high.id, low.id]
 
-    def test_two_step_query_omits_joins_and_view_count_select(self):
-        """Step 1 skips user join and PostMedia subquery; Step 2 stays lean."""
+    def test_query_omits_view_count_from_select_and_stays_lean(self):
+        """Post list uses one lean query without view_count or heavy columns."""
         user = InstagramUserFactory(raw_api_data={"big": "data"})
         post = PostFactory(
             user=user,
@@ -1682,21 +1682,16 @@ class PostViewCountOrderingTest(TestCase):
             resp = self.client.get(self.url, {"ordering": "-view_count"})
 
         assert resp.status_code == status.HTTP_200_OK
-        expected_queries = 2
-        assert len(ctx.captured_queries) == expected_queries
-        step1_sql = ctx.captured_queries[0]["sql"]
-        step2_sql = ctx.captured_queries[1]["sql"]
-        assert '"instagram_user"' not in step1_sql
-        assert '"instagram_postmedia"' not in step1_sql
-        assert '"view_count"' not in step1_sql.split(" FROM ", 1)[0]
-        assert '"view_count"' not in step2_sql.split(" FROM ", 1)[0]
+        assert len(ctx.captured_queries) == 1
+        query_sql = ctx.captured_queries[0]["sql"]
+        assert '"view_count"' not in query_sql.split(" FROM ", 1)[0]
         for col in (
             '"raw_data"',
             '"raw_api_data"',
             '"moderation_result"',
             '"embedding"',
         ):
-            assert col not in step2_sql
+            assert col not in query_sql
 
     def test_canonical_cache_key_ignores_unknown_params(self):
         """Ignores unknown params when caching view_count ordering."""
